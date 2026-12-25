@@ -151,7 +151,8 @@ STOPWORDS = {
     "your", "it", "its", "get", "give", "tell", "please", "about", "take",
     "long", "much", "many", "their", "them", "they", "share", "predict",
     "say", "says", "said", "document", "documents", "file", "files",
-    "explain", "mention", "mentions", "state", "states", "record", "records",
+    "explain", "mention", "mentions", "state", "states", "record", "records", "explain", "mention", "mentions", "state", "states", "record", "records",
+    "and", "or", "but",
 }
 
 BLOCKED_TERM_PATTERNS = [
