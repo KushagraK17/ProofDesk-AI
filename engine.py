@@ -1,18 +1,26 @@
 import csv
+import gc
 import hashlib
 import io
 import json
 import math
 import os
 import re
+import shutil
 import sqlite3
+import tempfile
+import traceback
 import urllib.error
 import urllib.request
+import uuid
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+# Default single-thread OCR before Tesseract runs (safe if already set in Render env)
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
 try:
     from pypdf import PdfReader
@@ -29,6 +37,17 @@ try:
 except ImportError:
     pytesseract = None
 
+
+def _env_int(name: str, default: int, min_val: int = 1) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(min_val, int(raw))
+    except ValueError:
+        return default
+
+
 # Core filesystem paths
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -36,15 +55,32 @@ UPLOADS_DIR = DATA_DIR / "uploads"
 REAL_DATA_DIR = BASE_DIR / "real_data"
 DB_PATH = DATA_DIR / "proofrail_real.db"  # Clean DB with zero demo data
 
-MAX_FILE_BYTES = 50 * 1024 * 1024  # 50 MB per file
+# Configurable limits (Render Free-tier safe defaults)
+MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 20, min_val=1)
+MAX_FILE_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".csv", ".json"}
 MIN_COSINE_SIMILARITY = 0.07
 
 # OCR configuration for scanned / image-based PDFs
 TESSERACT_CMD = os.getenv("TESSERACT_CMD", r"C:\Program Files\Tesseract-OCR\tesseract.exe").strip()
-OCR_LANG = os.getenv("OCR_LANG", "eng").strip()
-OCR_DPI = int(os.getenv("OCR_DPI", "200"))
+OCR_LANG = os.getenv("OCR_LANG", "eng").strip() or "eng"
+OCR_DPI = _env_int("OCR_DPI", 150, min_val=72)
+OCR_MAX_DIM_PX = _env_int("OCR_MAX_DIM_PX", 2200, min_val=800)
+OCR_TEXT_THRESHOLD = _env_int("OCR_TEXT_THRESHOLD", 40, min_val=1)
+MAX_OCR_PAGES = _env_int("MAX_OCR_PAGES", 20, min_val=0)
+OCR_CONFIG = os.getenv("OCR_CONFIG", "--oem 1 --psm 3").strip()
 ENABLE_PDF_OCR = os.getenv("ENABLE_PDF_OCR", "true").strip().lower() in {"1", "true", "yes"}
+
+STAGING_PREFIX = "__staging__"
+ALLOWED_JOB_FIELDS = {
+    "status",
+    "current_page",
+    "total_pages",
+    "ocr_pages",
+    "chunks_indexed",
+    "message",
+    "error",
+}
 
 for _d in (DATA_DIR, UPLOADS_DIR, REAL_DATA_DIR / "product", REAL_DATA_DIR / "service"):
     _d.mkdir(parents=True, exist_ok=True)
@@ -178,13 +214,24 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            block = fh.read(chunk_size)
+            if not block:
+                break
+            h.update(block)
+    return h.hexdigest()
+
+
 @contextmanager
 def get_conn():
-    conn = sqlite3.connect(DB_PATH, timeout=15.0)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA busy_timeout = 10000")
+    conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA synchronous = NORMAL")
     try:
         yield conn
         conn.commit()
@@ -197,6 +244,7 @@ def get_conn():
 
 def init_db() -> None:
     with get_conn() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS documents (
@@ -246,6 +294,111 @@ def init_db() -> None:
             """
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_workspace ON audit_logs(workspace, id DESC)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS index_jobs (
+                job_id TEXT PRIMARY KEY,
+                workspace TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                status TEXT NOT NULL,
+                current_page INTEGER NOT NULL DEFAULT 0,
+                total_pages INTEGER NOT NULL DEFAULT 0,
+                ocr_pages INTEGER NOT NULL DEFAULT 0,
+                chunks_indexed INTEGER NOT NULL DEFAULT 0,
+                message TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                origin TEXT NOT NULL DEFAULT 'upload',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_workspace ON index_jobs(workspace, created_at DESC)")
+
+        # Cleanup leftover staging documents and mark interrupted jobs after server restart
+        conn.execute("DELETE FROM documents WHERE workspace LIKE ?", (f"{STAGING_PREFIX}%",))
+        conn.execute(
+            """
+            UPDATE index_jobs
+            SET status = 'failed',
+                error = 'Server restarted before indexing completed.',
+                message = 'Interrupted by server restart. Please upload again.',
+                updated_at = ?
+            WHERE status IN ('queued', 'processing')
+            """,
+            (utc_now_iso(),),
+        )
+
+
+# ---------------------------
+# Background Job Tracking Helpers
+# ---------------------------
+
+def create_job(
+    job_id: str,
+    workspace: str,
+    filename: str,
+    origin: str = "upload",
+    message: str = "Queued for indexing...",
+) -> Dict[str, Any]:
+    ws = normalize_workspace(workspace)
+    now = utc_now_iso()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO index_jobs (
+                job_id, workspace, filename, status, current_page, total_pages,
+                ocr_pages, chunks_indexed, message, error, origin, created_at, updated_at
+            )
+            VALUES (?, ?, ?, 'queued', 0, 0, 0, 0, ?, '', ?, ?, ?)
+            """,
+            (job_id, ws, filename, message, origin, now, now),
+        )
+    return {
+        "job_id": job_id,
+        "workspace": ws,
+        "filename": filename,
+        "status": "queued",
+        "current_page": 0,
+        "total_pages": 0,
+        "ocr_pages": 0,
+        "chunks_indexed": 0,
+        "message": message,
+        "error": "",
+        "origin": origin,
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
+def update_job(job_id: Optional[str], **fields: Any) -> None:
+    if not job_id:
+        return
+    valid = {k: v for k, v in fields.items() if k in ALLOWED_JOB_FIELDS}
+    if not valid:
+        return
+    valid["updated_at"] = utc_now_iso()
+    cols = ", ".join(f"{k} = ?" for k in valid.keys())
+    params = list(valid.values()) + [job_id]
+    with get_conn() as conn:
+        conn.execute(f"UPDATE index_jobs SET {cols} WHERE job_id = ?", params)
+
+
+def get_job(job_id: str) -> Optional[Dict[str, Any]]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM index_jobs WHERE job_id = ?", (job_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_jobs(workspace: str = "product", limit: int = 15) -> List[Dict[str, Any]]:
+    ws = normalize_workspace(workspace)
+    limit = max(1, min(100, limit))
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM index_jobs WHERE workspace = ? ORDER BY created_at DESC LIMIT ?",
+            (ws, limit),
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 # ---------------------------
@@ -286,13 +439,18 @@ def check_output_safety(answer: str) -> Tuple[str, bool]:
 
 
 # ---------------------------
-# Real Document Parsing & OCR
+# Real Document Parsing & Low-RAM Streaming OCR
 # ---------------------------
 
 def sanitize_filename(filename: str) -> str:
     base = Path(filename or "document.txt").name
     cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base).strip("._")
     return cleaned or "document.txt"
+
+
+def _configure_tesseract() -> None:
+    if pytesseract is not None and TESSERACT_CMD and Path(TESSERACT_CMD).exists():
+        pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
 
 
 def _flatten_json(item: Any, prefix: str = "") -> List[str]:
@@ -312,54 +470,53 @@ def _flatten_json(item: Any, prefix: str = "") -> List[str]:
     return out
 
 
-def _ocr_pdf_pages(content_bytes: bytes, only_pages: Optional[List[int]] = None) -> List[Tuple[int, str]]:
-    if pdfium is None or pytesseract is None:
-        return []
-    if TESSERACT_CMD and Path(TESSERACT_CMD).exists():
-        pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
+def _ocr_single_pdfium_page(page: Any) -> str:
+    if pytesseract is None:
+        return ""
+    _configure_tesseract()
 
-    target_set = set(only_pages) if only_pages else None
-    scale = max(1.0, OCR_DPI / 72.0)
-    results: List[Tuple[int, str]] = []
-
-    doc = pdfium.PdfDocument(content_bytes)
+    bitmap = None
+    pil_img = None
+    gray_img = None
     try:
-        for i in range(len(doc)):
-            page_num = i + 1
-            if target_set is not None and page_num not in target_set:
-                continue
-            page = doc[i]
-            bitmap = page.render(scale=scale)
-            pil_image = bitmap.to_pil()
-            try:
-                text = (pytesseract.image_to_string(pil_image, lang=OCR_LANG) or "").strip()
-            except Exception:
-                text = ""
-            finally:
-                pil_image.close()
-                bitmap.close()
-                page.close()
-            if text:
-                results.append((page_num, text))
+        scale = max(1.0, OCR_DPI / 72.0)
+        try:
+            w_pt, h_pt = page.get_size()
+            max_pt = max(float(w_pt), float(h_pt))
+            if max_pt > 0 and max_pt * scale > OCR_MAX_DIM_PX:
+                scale = max(0.5, OCR_MAX_DIM_PX / max_pt)
+        except Exception:
+            pass
+
+        bitmap = page.render(scale=scale)
+        pil_img = bitmap.to_pil()
+        gray_img = pil_img.convert("L")  # Grayscale cuts OCR RAM significantly
+        pil_img.close()
+        pil_img = None
+
+        text = (pytesseract.image_to_string(gray_img, lang=OCR_LANG, config=OCR_CONFIG) or "").strip()
+        return text
     finally:
-        doc.close()
+        for obj in (gray_img, pil_img, bitmap):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        del gray_img, pil_img, bitmap
 
-    return results
 
-
-def extract_pages_from_bytes(filename: str, content_bytes: bytes) -> List[Tuple[int, str]]:
-    ext = Path(filename).suffix.lower()
+def _extract_non_pdf_text(ext: str, source_path: Path) -> str:
+    raw = source_path.read_text(encoding="utf-8-sig", errors="replace").strip()
     if ext in {".txt", ".md"}:
-        text = content_bytes.decode("utf-8-sig", errors="replace").strip()
-        if not text:
+        if not raw:
             raise ValueError("The uploaded text file is empty.")
-        return [(1, text)]
+        return raw
 
     if ext == ".csv":
-        text = content_bytes.decode("utf-8-sig", errors="replace").strip()
-        if not text:
+        if not raw:
             raise ValueError("The uploaded CSV file is empty.")
-        rows = [r for r in csv.reader(io.StringIO(text)) if any(cell.strip() for cell in r)]
+        rows = [r for r in csv.reader(io.StringIO(raw)) if any(cell.strip() for cell in r)]
         if not rows:
             raise ValueError("No non-empty rows found in this CSV file.")
         headers = [h.strip() or f"col_{i + 1}" for i, h in enumerate(rows[0])]
@@ -378,14 +535,13 @@ def extract_pages_from_bytes(filename: str, content_bytes: bytes) -> List[Tuple[
         if not lines:
             raise ValueError("No readable row values found in this CSV file.")
         blocks = ["\n".join(lines[i : i + 8]) for i in range(0, len(lines), 8)]
-        return [(1, "\n\n".join(blocks))]
+        return "\n\n".join(blocks)
 
     if ext == ".json":
-        text = content_bytes.decode("utf-8-sig", errors="replace").strip()
-        if not text:
+        if not raw:
             raise ValueError("The uploaded JSON file is empty.")
         try:
-            obj = json.loads(text)
+            obj = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise ValueError(f"Invalid JSON file: {exc}") from exc
         blocks: List[str] = []
@@ -400,52 +556,7 @@ def extract_pages_from_bytes(filename: str, content_bytes: bytes) -> List[Tuple[
                 blocks.append("\n".join(lines))
         if not blocks:
             raise ValueError("No readable fields found in this JSON file.")
-        return [(1, "\n\n".join(blocks))]
-
-    if ext == ".pdf":
-        if not content_bytes:
-            raise ValueError("The uploaded PDF file is empty (0 bytes).")
-        if PdfReader is None:
-            raise ValueError("PDF support requires pypdf. Run: pip install pypdf")
-
-        pages: List[Tuple[int, str]] = []
-        missing_page_indices: List[int] = []
-
-        try:
-            reader = PdfReader(io.BytesIO(content_bytes))
-            for idx, page in enumerate(reader.pages, start=1):
-                text = (page.extract_text() or "").strip()
-                if text:
-                    pages.append((idx, text))
-                else:
-                    missing_page_indices.append(idx)
-        except Exception as exc:
-            if not ENABLE_PDF_OCR:
-                raise ValueError(f"Could not read PDF file: {exc}") from exc
-            missing_page_indices = []
-
-        if ENABLE_PDF_OCR and (missing_page_indices or not pages):
-            try:
-                ocr_pages = _ocr_pdf_pages(content_bytes, only_pages=missing_page_indices or None)
-            except Exception as exc:
-                if not pages:
-                    raise ValueError(f"PDF OCR failed: {exc}") from exc
-                ocr_pages = []
-
-            if ocr_pages:
-                merged = {p: t for p, t in pages}
-                for p, t in ocr_pages:
-                    if t.strip():
-                        merged[p] = t.strip()
-                pages = [(p, merged[p]) for p in sorted(merged.keys())]
-
-        if not pages:
-            if pytesseract is None or pdfium is None:
-                raise ValueError(
-                    "No selectable text found in this PDF. Install OCR deps: pip install pypdfium2 pytesseract and Tesseract OCR."
-                )
-            raise ValueError("No selectable or OCR-readable text found in this PDF.")
-        return pages
+        return "\n\n".join(blocks)
 
     raise ValueError("Unsupported format. Use .pdf, .txt, .md, .csv, or .json files.")
 
@@ -485,37 +596,72 @@ def chunk_text(text: str, max_words: int = 110, overlap_words: int = 25) -> List
     return chunks
 
 
-def index_document(
-    filename: str,
-    content_bytes: bytes,
-    workspace: str = "product",
-    save_to_disk: bool = True,
-    origin: str = "upload",
-) -> Dict[str, Any]:
-    ws = normalize_workspace(workspace)
-    safe_name = sanitize_filename(filename)
-    ext = Path(safe_name).suffix.lower().lstrip(".") or "txt"
-    pages = extract_pages_from_bytes(safe_name, content_bytes)
+def _insert_page_chunks(
+    doc_id: int,
+    staging_ws: str,
+    staging_name: str,
+    page_num: int,
+    start_chunk_idx: int,
+    page_text: str,
+) -> int:
+    page_chunks = chunk_text(page_text)
+    if not page_chunks:
+        return 0
+    rows = [
+        (doc_id, staging_ws, staging_name, page_num, start_chunk_idx + offset, ch)
+        for offset, ch in enumerate(page_chunks)
+    ]
+    with get_conn() as conn:
+        conn.executemany(
+            """
+            INSERT INTO chunks (doc_id, workspace, filename, page, chunk_index, content)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+    return len(rows)
 
-    all_chunks: List[Tuple[int, int, str]] = []
-    chunk_idx = 1
-    for page_num, page_text in pages:
-        for ch in chunk_text(page_text):
-            all_chunks.append((page_num, chunk_idx, ch))
-            chunk_idx += 1
 
-    if not all_chunks:
-        raise ValueError("Could not extract any searchable chunks from this file.")
+def _create_staging_document(
+    staging_ws: str,
+    staging_name: str,
+    ext: str,
+    size_bytes: int,
+    digest: str,
+    origin: str,
+    now: str,
+) -> int:
+    with get_conn() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO documents (workspace, filename, doc_type, chunk_count, size_bytes, sha256, origin, uploaded_at)
+            VALUES (?, ?, ?, 0, ?, ?, ?, ?)
+            """,
+            (staging_ws, staging_name, ext, size_bytes, digest, origin, now),
+        )
+        return int(cursor.lastrowid)
 
-    if save_to_disk:
-        ws_dir = UPLOADS_DIR / ws
-        ws_dir.mkdir(parents=True, exist_ok=True)
-        (ws_dir / safe_name).write_bytes(content_bytes)
 
-    now = utc_now_iso()
-    size_bytes = len(content_bytes)
-    digest = sha256_bytes(content_bytes)
+def _delete_document_row(doc_id: Optional[int]) -> None:
+    if doc_id is None:
+        return
+    try:
+        with get_conn() as conn:
+            conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+    except Exception:
+        pass
 
+
+def _commit_staged_document(
+    staging_doc_id: int,
+    ws: str,
+    safe_name: str,
+    total_chunks: int,
+    size_bytes: int,
+    digest: str,
+    origin: str,
+    now: str,
+) -> int:
     with get_conn() as conn:
         existing = conn.execute(
             "SELECT id FROM documents WHERE workspace = ? AND filename = ?",
@@ -524,35 +670,441 @@ def index_document(
         if existing:
             conn.execute("DELETE FROM documents WHERE id = ?", (existing["id"],))
 
-        cursor = conn.execute(
+        conn.execute(
             """
-            INSERT INTO documents (workspace, filename, doc_type, chunk_count, size_bytes, sha256, origin, uploaded_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            UPDATE documents
+            SET workspace = ?, filename = ?, chunk_count = ?, size_bytes = ?,
+                sha256 = ?, origin = ?, uploaded_at = ?
+            WHERE id = ?
             """,
-            (ws, safe_name, ext, len(all_chunks), size_bytes, digest, origin, now),
+            (ws, safe_name, total_chunks, size_bytes, digest, origin, now, staging_doc_id),
         )
-        doc_id = cursor.lastrowid
-        conn.executemany(
-            """
-            INSERT INTO chunks (doc_id, workspace, filename, page, chunk_index, content)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            [(doc_id, ws, safe_name, p, idx, text) for (p, idx, text) in all_chunks],
+        conn.execute(
+            "UPDATE chunks SET workspace = ?, filename = ? WHERE doc_id = ?",
+            (ws, safe_name, staging_doc_id),
+        )
+    return staging_doc_id
+
+
+def _stream_pdf_pages_to_staging(
+    source_path: Path,
+    staging_doc_id: int,
+    staging_ws: str,
+    staging_name: str,
+    job_id: Optional[str],
+    safe_name: str,
+) -> Tuple[int, int, int, bool, Optional[str]]:
+    """
+    Process a PDF directly from disk one page at a time:
+    1) Try native embedded text first (near-zero RAM, fast).
+    2) Fall back to grayscale Tesseract OCR only if page text is short/empty.
+    3) Immediately chunk and commit each page to SQLite, then release memory.
+
+    Returns: (total_pages, total_chunks, ocr_count, ocr_cap_hit, last_ocr_error)
+    """
+    total_pages = 0
+    total_chunks = 0
+    next_chunk_idx = 1
+    ocr_count = 0
+    ocr_cap_hit = False
+    last_ocr_error: Optional[str] = None
+
+    if pdfium is not None:
+        pdf = None
+        try:
+            pdf = pdfium.PdfDocument(str(source_path))
+            total_pages = len(pdf)
+            update_job(
+                job_id,
+                status="processing",
+                total_pages=total_pages,
+                current_page=0,
+                ocr_pages=0,
+                chunks_indexed=0,
+                message=f"Starting {safe_name} ({total_pages} page(s))...",
+            )
+            print(f"[INDEX] Start {safe_name}: {total_pages} pages via pdfium", flush=True)
+
+            for i in range(total_pages):
+                page_num = i + 1
+                page = None
+                textpage = None
+                native_text = ""
+                page_text = ""
+                used_ocr = False
+
+                try:
+                    page = pdf[i]
+                    try:
+                        textpage = page.get_textpage()
+                        native_text = (textpage.get_text_range() or "").strip()
+                    except Exception:
+                        native_text = ""
+                    finally:
+                        if textpage is not None:
+                            try:
+                                textpage.close()
+                            except Exception:
+                                pass
+                            textpage = None
+
+                    page_text = native_text
+
+                    if len(native_text) < OCR_TEXT_THRESHOLD and ENABLE_PDF_OCR:
+                        if pytesseract is None:
+                            last_ocr_error = "pytesseract is not installed."
+                        elif ocr_count >= MAX_OCR_PAGES:
+                            ocr_cap_hit = True
+                        else:
+                            try:
+                                ocr_text = _ocr_single_pdfium_page(page)
+                                ocr_count += 1
+                                used_ocr = True
+                                if len(ocr_text) > len(native_text):
+                                    page_text = ocr_text
+                            except Exception as exc:
+                                last_ocr_error = str(exc)
+                                print(f"[OCR WARN] {safe_name} p.{page_num}: {exc}", flush=True)
+
+                    if page_text:
+                        added = _insert_page_chunks(
+                            staging_doc_id,
+                            staging_ws,
+                            staging_name,
+                            page_num,
+                            next_chunk_idx,
+                            page_text,
+                        )
+                        next_chunk_idx += added
+                        total_chunks += added
+                finally:
+                    if textpage is not None:
+                        try:
+                            textpage.close()
+                        except Exception:
+                            pass
+                    if page is not None:
+                        try:
+                            page.close()
+                        except Exception:
+                            pass
+                    del textpage, page, native_text, page_text
+                    if used_ocr:
+                        gc.collect()
+
+                msg = f"Indexing page {page_num}/{total_pages}"
+                if ocr_count > 0:
+                    msg += f" (OCR pages: {ocr_count}/{MAX_OCR_PAGES})"
+                update_job(
+                    job_id,
+                    status="processing",
+                    current_page=page_num,
+                    total_pages=total_pages,
+                    ocr_pages=ocr_count,
+                    chunks_indexed=total_chunks,
+                    message=msg,
+                )
+            return total_pages, total_chunks, ocr_count, ocr_cap_hit, last_ocr_error
+        except Exception as pdfium_exc:
+            print(f"[INDEX WARN] pdfium failed on {safe_name}: {pdfium_exc}", flush=True)
+            if PdfReader is None:
+                raise ValueError(f"Could not read PDF file: {pdfium_exc}") from pdfium_exc
+            # Reset before pypdf fallback
+            if total_chunks > 0:
+                with get_conn() as conn:
+                    conn.execute("DELETE FROM chunks WHERE doc_id = ?", (staging_doc_id,))
+                total_chunks = 0
+                next_chunk_idx = 1
+        finally:
+            if pdf is not None:
+                try:
+                    pdf.close()
+                except Exception:
+                    pass
+            gc.collect()
+
+    # Fallback when pypdfium2 is unavailable or failed to open the PDF
+    if PdfReader is None:
+        raise ValueError("PDF support requires pypdfium2 or pypdf.")
+
+    reader = PdfReader(str(source_path))
+    total_pages = len(reader.pages)
+    update_job(
+        job_id,
+        status="processing",
+        total_pages=total_pages,
+        current_page=0,
+        ocr_pages=0,
+        chunks_indexed=0,
+        message=f"Starting {safe_name} ({total_pages} page(s))...",
+    )
+    for idx, page in enumerate(reader.pages, start=1):
+        try:
+            page_text = (page.extract_text() or "").strip()
+        except Exception:
+            page_text = ""
+        if page_text:
+            added = _insert_page_chunks(
+                staging_doc_id,
+                staging_ws,
+                staging_name,
+                idx,
+                next_chunk_idx,
+                page_text,
+            )
+            next_chunk_idx += added
+            total_chunks += added
+        update_job(
+            job_id,
+            status="processing",
+            current_page=idx,
+            total_pages=total_pages,
+            ocr_pages=0,
+            chunks_indexed=total_chunks,
+            message=f"Indexing page {idx}/{total_pages}",
+        )
+    return total_pages, total_chunks, 0, False, last_ocr_error
+
+
+def index_document_from_path(
+    filename: str,
+    source_path: Path,
+    workspace: str = "product",
+    save_to_disk: bool = True,
+    origin: str = "upload",
+    job_id: Optional[str] = None,
+    cleanup_source: bool = False,
+) -> Dict[str, Any]:
+    """Memory-bounded document indexer that streams files directly from disk into SQLite."""
+    ws = normalize_workspace(workspace)
+    safe_name = sanitize_filename(filename)
+    ext_with_dot = Path(safe_name).suffix.lower()
+    ext = ext_with_dot.lstrip(".") or "txt"
+
+    if ext_with_dot not in SUPPORTED_EXTENSIONS:
+        raise ValueError("Unsupported format. Use .pdf, .txt, .md, .csv, or .json files.")
+
+    staging_doc_id: Optional[int] = None
+    tmp_saved_path: Optional[Path] = None
+
+    try:
+        if not source_path.exists():
+            raise ValueError("Uploaded temporary file is missing.")
+        size_bytes = source_path.stat().st_size
+        if size_bytes <= 0:
+            raise ValueError("The uploaded file is empty (0 bytes).")
+        if size_bytes > MAX_FILE_BYTES:
+            raise ValueError(f"File exceeds {MAX_UPLOAD_MB} MB limit.")
+
+        update_job(job_id, status="processing", message=f"Preparing {safe_name}...")
+        digest = sha256_file(source_path)
+        now = utc_now_iso()
+
+        staging_ws = f"{STAGING_PREFIX}{ws}"
+        staging_name = f"{job_id or uuid.uuid4().hex[:8]}__{safe_name}"
+        staging_doc_id = _create_staging_document(
+            staging_ws, staging_name, ext, size_bytes, digest, origin, now
         )
 
-    return {
-        "id": doc_id,
-        "workspace": ws,
-        "filename": safe_name,
-        "doc_type": ext,
-        "chunk_count": len(all_chunks),
-        "size_bytes": size_bytes,
-        "origin": origin,
-        "uploaded_at": now,
-    }
+        ocr_count = 0
+        ocr_cap_hit = False
+        last_ocr_error: Optional[str] = None
+
+        if ext_with_dot == ".pdf":
+            total_pages, total_chunks, ocr_count, ocr_cap_hit, last_ocr_error = (
+                _stream_pdf_pages_to_staging(
+                    source_path, staging_doc_id, staging_ws, staging_name, job_id, safe_name
+                )
+            )
+            if total_chunks == 0:
+                if ENABLE_PDF_OCR and (pytesseract is None or pdfium is None):
+                    raise ValueError(
+                        "No selectable text found in this PDF. Install OCR deps: pypdfium2, pytesseract, and Tesseract OCR."
+                    )
+                if last_ocr_error:
+                    raise ValueError(f"No readable text found in this PDF (OCR error: {last_ocr_error}).")
+                if ocr_cap_hit and MAX_OCR_PAGES == 0:
+                    raise ValueError("No selectable text found in this PDF and OCR page limit is 0.")
+                raise ValueError("No selectable or OCR-readable text found in this PDF.")
+        else:
+            total_pages = 1
+            update_job(
+                job_id,
+                status="processing",
+                current_page=0,
+                total_pages=1,
+                message=f"Extracting {safe_name}...",
+            )
+            text = _extract_non_pdf_text(ext_with_dot, source_path)
+            total_chunks = _insert_page_chunks(
+                staging_doc_id, staging_ws, staging_name, 1, 1, text
+            )
+            if total_chunks == 0:
+                raise ValueError("Could not extract any searchable chunks from this file.")
+            update_job(
+                job_id,
+                status="processing",
+                current_page=1,
+                total_pages=1,
+                chunks_indexed=total_chunks,
+                message=f"Indexed {total_chunks} chunk(s) from {safe_name}",
+            )
+
+        # Stage the persisted file copy before flipping DB row live
+        final_saved_path: Optional[Path] = None
+        if save_to_disk:
+            ws_dir = UPLOADS_DIR / ws
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            final_saved_path = ws_dir / safe_name
+            tmp_saved_path = ws_dir / f".{uuid.uuid4().hex}_{safe_name}.tmp"
+            shutil.copyfile(source_path, tmp_saved_path)
+
+        doc_id = _commit_staged_document(
+            staging_doc_id, ws, safe_name, total_chunks, size_bytes, digest, origin, now
+        )
+        staging_doc_id = None  # Now committed live; do not delete in except block
+
+        if tmp_saved_path is not None and final_saved_path is not None:
+            os.replace(tmp_saved_path, final_saved_path)
+            tmp_saved_path = None
+
+        note = f"Indexed {total_chunks} chunk(s) across {total_pages} page(s)."
+        if ocr_count > 0:
+            note += f" OCR applied to {ocr_count} scanned page(s)."
+        if ocr_cap_hit:
+            note += f" Free-tier OCR cap ({MAX_OCR_PAGES} scanned pages) reached; remaining scanned pages were skipped."
+
+        update_job(
+            job_id,
+            status="completed",
+            current_page=total_pages,
+            total_pages=total_pages,
+            ocr_pages=ocr_count,
+            chunks_indexed=total_chunks,
+            message=note,
+            error="",
+        )
+        print(f"[INDEX DONE] {safe_name}: {note}", flush=True)
+
+        return {
+            "id": doc_id,
+            "workspace": ws,
+            "filename": safe_name,
+            "doc_type": ext,
+            "chunk_count": total_chunks,
+            "size_bytes": size_bytes,
+            "origin": origin,
+            "uploaded_at": now,
+            "ocr_pages": ocr_count,
+            "pages": total_pages,
+            "message": note,
+        }
+    except Exception as exc:
+        _delete_document_row(staging_doc_id)
+        if tmp_saved_path is not None and tmp_saved_path.exists():
+            try:
+                tmp_saved_path.unlink()
+            except Exception:
+                pass
+        print(f"[INDEX FAIL] {safe_name}: {exc}\n{traceback.format_exc()}", flush=True)
+        update_job(
+            job_id,
+            status="failed",
+            error=str(exc),
+            message="Indexing failed. See error details below.",
+        )
+        raise
+    finally:
+        if cleanup_source and source_path.exists():
+            try:
+                source_path.unlink()
+            except Exception:
+                pass
+        gc.collect()
 
 
-def sync_local_folder(workspace: str = "product") -> Dict[str, Any]:
+def extract_pages_from_bytes(filename: str, content_bytes: bytes) -> List[Tuple[int, str]]:
+    """Backwards-compatible helper using disk-backed extraction for PDFs."""
+    ext = Path(filename).suffix.lower()
+    if not content_bytes:
+        raise ValueError("The uploaded file is empty (0 bytes).")
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext or ".txt") as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(content_bytes)
+        if ext != ".pdf":
+            return [(1, _extract_non_pdf_text(ext, tmp_path))]
+
+        pages: List[Tuple[int, str]] = []
+        if pdfium is not None:
+            doc = pdfium.PdfDocument(str(tmp_path))
+            try:
+                ocr_count = 0
+                for i in range(len(doc)):
+                    page = doc[i]
+                    tp = None
+                    try:
+                        tp = page.get_textpage()
+                        txt = (tp.get_text_range() or "").strip()
+                    finally:
+                        if tp is not None:
+                            tp.close()
+                    if len(txt) < OCR_TEXT_THRESHOLD and ENABLE_PDF_OCR and ocr_count < MAX_OCR_PAGES:
+                        try:
+                            ocr_txt = _ocr_single_pdfium_page(page)
+                            ocr_count += 1
+                            if len(ocr_txt) > len(txt):
+                                txt = ocr_txt
+                        except Exception:
+                            pass
+                    page.close()
+                    if txt:
+                        pages.append((i + 1, txt))
+            finally:
+                doc.close()
+            if pages:
+                return pages
+        if PdfReader is not None:
+            reader = PdfReader(str(tmp_path))
+            for idx, page in enumerate(reader.pages, start=1):
+                txt = (page.extract_text() or "").strip()
+                if txt:
+                    pages.append((idx, txt))
+        if not pages:
+            raise ValueError("No selectable or OCR-readable text found in this PDF.")
+        return pages
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
+
+
+def index_document(
+    filename: str,
+    content_bytes: bytes,
+    workspace: str = "product",
+    save_to_disk: bool = True,
+    origin: str = "upload",
+) -> Dict[str, Any]:
+    """Backwards-compatible bytes wrapper around streaming index_document_from_path."""
+    ext = Path(sanitize_filename(filename)).suffix.lower() or ".txt"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+        tmp_path = Path(tmp.name)
+        tmp.write(content_bytes)
+    return index_document_from_path(
+        filename=filename,
+        source_path=tmp_path,
+        workspace=workspace,
+        save_to_disk=save_to_disk,
+        origin=origin,
+        cleanup_source=True,
+    )
+
+
+def sync_local_folder(workspace: str = "product", job_id: Optional[str] = None) -> Dict[str, Any]:
     """Scan real_data/<workspace>/ and index new or changed files using SHA-256."""
     ws = normalize_workspace(workspace)
     folder = REAL_DATA_DIR / ws
@@ -569,29 +1121,76 @@ def sync_local_folder(workspace: str = "product") -> Dict[str, Any]:
         ).fetchall()
     existing_hashes = {r["filename"]: r["sha256"] for r in rows}
 
-    for path in sorted(folder.iterdir()):
-        if not path.is_file() or path.name.startswith("."):
-            continue
-        if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
-            continue
+    candidates = [
+        p for p in sorted(folder.iterdir())
+        if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in SUPPORTED_EXTENSIONS
+    ]
+    total_files = len(candidates)
+
+    update_job(
+        job_id,
+        status="processing",
+        current_page=0,
+        total_pages=max(1, total_files),
+        message=f"Scanning {total_files} file(s) in real_data/{ws}...",
+    )
+
+    for idx, path in enumerate(candidates, start=1):
         try:
-            data = path.read_bytes()
-            if len(data) > MAX_FILE_BYTES:
-                errors.append({"file": path.name, "error": "Exceeds upload size limit."})
+            size_bytes = path.stat().st_size
+            if size_bytes > MAX_FILE_BYTES:
+                errors.append({"file": path.name, "error": f"Exceeds {MAX_UPLOAD_MB} MB limit."})
                 continue
             safe_name = sanitize_filename(path.name)
-            digest = sha256_bytes(data)
+            digest = sha256_file(path)
             if existing_hashes.get(safe_name) == digest:
                 skipped.append(safe_name)
+                update_job(
+                    job_id,
+                    status="processing",
+                    current_page=idx,
+                    total_pages=max(1, total_files),
+                    message=f"Skipped unchanged ({idx}/{total_files}): {safe_name}",
+                )
                 continue
+
             was_existing = safe_name in existing_hashes
-            index_document(path.name, data, workspace=ws, save_to_disk=False, origin="folder")
+            index_document_from_path(
+                filename=path.name,
+                source_path=path,
+                workspace=ws,
+                save_to_disk=False,
+                origin="folder",
+                cleanup_source=False,
+            )
             if was_existing:
                 updated.append(safe_name)
             else:
                 indexed.append(safe_name)
+
+            update_job(
+                job_id,
+                status="processing",
+                current_page=idx,
+                total_pages=max(1, total_files),
+                chunks_indexed=len(indexed) + len(updated),
+                message=f"Synced ({idx}/{total_files}): {safe_name}",
+            )
         except Exception as exc:
             errors.append({"file": path.name, "error": str(exc)})
+
+    summary = (
+        f"Sync done: {len(indexed)} new, {len(updated)} updated, "
+        f"{len(skipped)} unchanged, {len(errors)} error(s)."
+    )
+    update_job(
+        job_id,
+        status="completed",
+        current_page=max(1, total_files),
+        total_pages=max(1, total_files),
+        message=summary,
+        error="; ".join(f"{e['file']}: {e['error']}" for e in errors) if errors else "",
+    )
 
     return {
         "workspace": ws,
@@ -600,6 +1199,7 @@ def sync_local_folder(workspace: str = "product") -> Dict[str, Any]:
         "updated": updated,
         "skipped": skipped,
         "errors": errors,
+        "message": summary,
     }
 
 

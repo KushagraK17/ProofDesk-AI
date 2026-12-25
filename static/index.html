@@ -163,6 +163,7 @@
     .view { display: none; animation: fadeIn 0.2s ease; }
     .view.active { display: block; }
     @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes progressPulse { 0% { opacity: 0.65; } 50% { opacity: 1; } 100% { opacity: 0.65; } }
     .hero {
       background: linear-gradient(125deg, #0b1221 0%, #162447 58%, #1e3a8a 100%);
       color: #ffffff; border-radius: 18px; padding: 28px 32px; box-shadow: var(--shadow-lg);
@@ -259,9 +260,10 @@
       display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px;
       font-size: 11px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; white-space: nowrap;
     }
-    .badge.VERIFIED, .badge.PASS { background: var(--verified-bg); color: var(--verified); border: 1px solid var(--verified-border); }
-    .badge.BLOCKED, .badge.BLOCK, .badge.FAIL { background: var(--blocked-bg); color: var(--blocked); border: 1px solid var(--blocked-border); }
-    .badge.REFUSED, .badge.REFUSE { background: var(--refused-bg); color: var(--refused); border: 1px solid var(--refused-border); }
+    .badge.VERIFIED, .badge.PASS, .badge.completed { background: var(--verified-bg); color: var(--verified); border: 1px solid var(--verified-border); }
+    .badge.BLOCKED, .badge.BLOCK, .badge.FAIL, .badge.failed { background: var(--blocked-bg); color: var(--blocked); border: 1px solid var(--blocked-border); }
+    .badge.REFUSED, .badge.REFUSE, .badge.queued { background: var(--refused-bg); color: var(--refused); border: 1px solid var(--refused-border); }
+    .badge.processing { background: var(--brand-soft); color: var(--brand-accent); border: 1px solid var(--border-strong); }
     .result-grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 20px; }
     .answer-body { font-size: 15.5px; line-height: 1.65; color: var(--text); margin: 14px 0; }
     .confidence-meter { width: 100%; height: 7px; border-radius: 999px; background: var(--border); overflow: hidden; margin-top: 6px; }
@@ -285,6 +287,17 @@
       margin-top: 14px; padding: 10px 14px; border-radius: 9px; font-size: 12.5px;
       background: var(--surface-subtle); border: 1px solid var(--border); color: var(--text-secondary); line-height: 1.5;
     }
+    .job-progress-wrap { margin-top: 14px; display: none; flex-direction: column; gap: 10px; }
+    .job-progress-wrap.active { display: flex; }
+    .job-progress-card {
+      background: var(--surface-subtle); border: 1px solid var(--border-strong);
+      border-left: 3.5px solid var(--brand-accent); border-radius: 10px; padding: 12px 14px; font-size: 12.5px;
+    }
+    .job-progress-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
+    .progress-track { width: 100%; height: 8px; background: var(--border); border-radius: 999px; overflow: hidden; margin: 7px 0; }
+    .progress-fill { height: 100%; border-radius: 999px; background: var(--brand-accent); transition: width 0.35s ease; }
+    .progress-fill.indeterminate { animation: progressPulse 1.3s ease-in-out infinite; }
+    .job-progress-meta { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; color: var(--text-muted); font-size: 12px; }
     .note-banner {
       margin-bottom: 18px; padding: 12px 16px; border-radius: 10px; font-size: 13px; line-height: 1.5;
       background: var(--brand-soft); border: 1px solid var(--border-strong); color: var(--text-secondary);
@@ -295,9 +308,10 @@
     th { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); background: var(--surface-subtle); }
     tbody tr.clickable { cursor: pointer; transition: background 0.12s ease; }
     tbody tr.clickable:hover { background: var(--surface-subtle); }
-    .toast { margin-top: 12px; padding: 10px 14px; border-radius: 9px; font-size: 13px; font-weight: 500; display: none; }
+    .toast { margin-top: 12px; padding: 10px 14px; border-radius: 9px; font-size: 13px; font-weight: 500; display: none; line-height: 1.45; }
     .toast.ok { display: block; background: var(--verified-bg); color: var(--verified); border: 1px solid var(--verified-border); }
     .toast.err { display: block; background: var(--blocked-bg); color: var(--blocked); border: 1px solid var(--blocked-border); }
+    .toast.info { display: block; background: var(--brand-soft); color: var(--brand-accent); border: 1px solid var(--border-strong); }
     .empty { color: var(--text-muted); text-align: center; padding: 30px 16px; font-size: 13.5px; }
     .modal-backdrop {
       position: fixed; inset: 0; background: rgba(11, 18, 33, 0.58); backdrop-filter: blur(4px);
@@ -368,7 +382,8 @@
       <div class="pulse-row"><span class="pulse-dot" id="sidebar-dot"></span><span id="sidebar-status">System Online</span></div>
       <div id="sidebar-ws">Workspace: Product Co.</div>
       <div id="sidebar-counts" class="mono" style="margin-top:4px; color:#cbd5e1;">0 doc(s) · 0 chunk(s)</div>
-      <div style="margin-top:8px; font-size:11px; color:#64748b;">Isolated SQLite Index · v2.1</div>
+      <div id="sidebar-job-note" class="mono" style="margin-top:5px; font-size:11px; color:#f4d89a; display:none;"></div>
+      <div style="margin-top:8px; font-size:11px; color:#64748b;">Isolated SQLite Index · v2.2</div>
     </div>
   </aside>
 
@@ -502,7 +517,7 @@
         <div class="card">
           <div class="dropzone" id="dropzone">
             <strong style="font-size:15px;">Drag &amp; drop PDF, TXT, MD, CSV, or JSON file(s) here</strong>
-            <p>Maximum 10 MB per file · Automatically extracted, chunked with overlap, and indexed in SQLite</p>
+            <p id="upload-limit-note">Maximum 20 MB per file · Streamed page-by-page in the background with text-first extraction &amp; OCR fallback</p>
             <input id="file-input" type="file" accept=".pdf,.txt,.md,.csv,.json" multiple style="display:none;" />
             <div class="dropzone-actions">
               <button class="btn btn-outline" type="button" onclick="document.getElementById('file-input').click()">Choose File(s)</button>
@@ -514,6 +529,7 @@
           <div class="folder-hint">
             <strong>Local bulk folder:</strong> Drop real files into <span class="mono" id="docs-folder-path">real_data/product</span> and click <strong>Sync real_data Folder</strong> (unchanged files are skipped via SHA-256).
           </div>
+          <div id="job-progress-wrap" class="job-progress-wrap" aria-live="polite"></div>
           <div id="upload-toast" class="toast"></div>
         </div>
 
@@ -531,6 +547,25 @@
               </thead>
               <tbody id="docs-tbody">
                 <tr><td colspan="7" class="empty">Loading documents...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" id="jobs-history-card">
+          <div class="card-header">
+            <h3>Recent Indexing Jobs</h3>
+            <button class="btn btn-outline btn-sm" type="button" onclick="loadJobs()">Refresh</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>File / Folder</th><th>Status</th><th>Progress</th><th>OCR Pages</th><th>Chunks</th><th>Message</th><th>Updated (UTC)</th>
+                </tr>
+              </thead>
+              <tbody id="jobs-tbody">
+                <tr><td colspan="7" class="empty">No background indexing jobs recorded yet.</td></tr>
               </tbody>
             </table>
           </div>
@@ -603,12 +638,30 @@
   </div>
 
   <script>
+    const SUPPORTED_EXTS = [".pdf", ".txt", ".md", ".csv", ".json"];
+    const POLL_INTERVAL_MS = 2500;
+    const MAX_POLL_ERRORS = 8;
+
     let workspaces = {};
     let currentWs = "product";
     let currentLogFilter = "ALL";
     let cachedLogs = [];
     let lastResult = null;
     let searchTimer = null;
+
+    let runtimeLimits = {
+      max_upload_mb: 20,
+      max_ocr_pages: 20,
+      ocr_dpi: 150,
+      ocr_enabled: true,
+    };
+
+    const trackedJobIdsByWs = {
+      product: new Set(),
+      service: new Set(),
+    };
+    let pollTimer = null;
+    let pollErrorCount = 0;
 
     function escapeHtml(value) {
       return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
@@ -623,6 +676,36 @@
       if (bytes < 1024) return bytes + " B";
       if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
       return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+    }
+
+    function showToast(type, message) {
+      const toast = document.getElementById("upload-toast");
+      if (!toast) return;
+      if (!type || !message) {
+        toast.className = "toast";
+        toast.textContent = "";
+        return;
+      }
+      toast.className = `toast ${type}`;
+      toast.textContent = message;
+    }
+
+    async function safeJsonFetch(url, options = {}) {
+      const res = await fetch(url, options);
+      const raw = await res.text();
+      let data = null;
+
+      try {
+        data = raw ? JSON.parse(raw) : {};
+      } catch {
+        throw new Error(`Server returned HTTP ${res.status} (non-JSON response). It may be waking up or busy—please retry.`);
+      }
+
+      if (!res.ok) {
+        const msg = (data && (data.detail || data.error || data.message)) || `Request failed (HTTP ${res.status})`;
+        throw new Error(msg);
+      }
+      return data;
     }
 
     function highlightText(rawText, terms) {
@@ -656,7 +739,10 @@
       document.querySelectorAll(".nav button").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
       document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
       if (name === "overview") loadOverview();
-      if (name === "docs") loadDocs();
+      if (name === "docs") {
+        loadDocs();
+        loadJobs();
+      }
       if (name === "logs") loadLogs();
     }
 
@@ -666,6 +752,15 @@
       const f = parseFloat(val).toFixed(2);
       document.getElementById("threshold-val").textContent = f;
       document.getElementById("console-threshold-pill").textContent = `Threshold: ${f}`;
+    }
+
+    function updateUploadLimitNote() {
+      const note = document.getElementById("upload-limit-note");
+      if (!note) return;
+      const ocrText = runtimeLimits.ocr_enabled
+        ? `text-first extraction + grayscale OCR fallback (up to ${runtimeLimits.max_ocr_pages} scanned pages @ ${runtimeLimits.ocr_dpi} DPI)`
+        : "native text extraction only (PDF OCR disabled)";
+      note.textContent = `Maximum ${runtimeLimits.max_upload_mb} MB per file · Async page-by-page indexing with ${ocrText}`;
     }
 
     function renderQuickChips() {
@@ -687,9 +782,7 @@
 
     async function refreshSuggestions() {
       try {
-        const res = await fetch(`/api/suggestions?workspace=${encodeURIComponent(currentWs)}`);
-        if (!res.ok) return;
-        const data = await res.json();
+        const data = await safeJsonFetch(`/api/suggestions?workspace=${encodeURIComponent(currentWs)}`);
         if (workspaces[currentWs]) {
           workspaces[currentWs].quick_prompts = data.prompts || [];
           renderQuickChips();
@@ -699,26 +792,46 @@
       }
     }
 
+    async function loadHealth() {
+      try {
+        const data = await safeJsonFetch(`/api/health?workspace=${encodeURIComponent(currentWs)}`);
+        if (typeof data.max_upload_mb === "number") runtimeLimits.max_upload_mb = data.max_upload_mb;
+        if (typeof data.max_ocr_pages === "number") runtimeLimits.max_ocr_pages = data.max_ocr_pages;
+        if (typeof data.ocr_dpi === "number") runtimeLimits.ocr_dpi = data.ocr_dpi;
+        if (typeof data.ocr_enabled === "boolean") runtimeLimits.ocr_enabled = data.ocr_enabled;
+        updateUploadLimitNote();
+      } catch {
+        // Fall back to default runtimeLimits
+      }
+    }
+
     async function initApp() {
       try {
-        const res = await fetch("/api/workspaces");
-        if (!res.ok) throw new Error("Failed to load workspace config.");
-        const data = await res.json();
+        const data = await safeJsonFetch("/api/workspaces");
         workspaces = data.workspaces;
         applyWorkspaceUI();
-        await loadOverview();
+        await Promise.all([loadHealth(), loadOverview(), loadJobs()]);
       } catch {
         document.getElementById("sidebar-status").textContent = "Offline";
         document.getElementById("sidebar-dot").classList.add("offline");
       }
     }
 
+    function stopPolling() {
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    }
+
     function switchWorkspace(ws) {
       if (currentWs === ws) return;
+      stopPolling();
+      pollErrorCount = 0;
       currentWs = ws;
       document.getElementById("ws-product").classList.toggle("active", ws === "product");
       document.getElementById("ws-service").classList.toggle("active", ws === "service");
-      document.getElementById("upload-toast").className = "toast";
+      showToast("", "");
       document.getElementById("selected-file-label").textContent = "";
       fileInput.value = "";
       lastResult = null;
@@ -728,6 +841,7 @@
       document.getElementById("log-detail").innerHTML = "";
       applyWorkspaceUI();
       loadOverview();
+      loadJobs();
       if (document.getElementById("view-docs").classList.contains("active")) loadDocs();
       if (document.getElementById("view-logs").classList.contains("active")) loadLogs();
     }
@@ -753,14 +867,13 @@
       document.getElementById("use-case-grid").innerHTML = meta.use_cases
         .map((u) => `<div class="mini-card"><h4>${escapeHtml(u.title)}</h4><p>${escapeHtml(u.desc)}</p></div>`)
         .join("");
+      updateUploadLimitNote();
       renderQuickChips();
     }
 
     async function loadOverview() {
       try {
-        const res = await fetch(`/api/stats?workspace=${encodeURIComponent(currentWs)}`);
-        if (!res.ok) throw new Error("Stats fetch failed");
-        const s = await res.json();
+        const s = await safeJsonFetch(`/api/stats?workspace=${encodeURIComponent(currentWs)}`);
         document.getElementById("sidebar-status").textContent = "System Online";
         document.getElementById("sidebar-dot").classList.remove("offline");
         document.getElementById("sidebar-counts").textContent = `${s.documents} doc(s) · ${s.chunks} chunk(s)`;
@@ -820,13 +933,11 @@
       btn.disabled = true;
       btn.textContent = "Verifying...";
       try {
-        const res = await fetch("/api/ask", {
+        const data = await safeJsonFetch("/api/ask", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ question, workspace: currentWs, threshold, response_style }),
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Request failed.");
         lastResult = data;
         renderResult(data);
         loadOverview();
@@ -929,12 +1040,140 @@
       }
     });
 
+    function scheduleNextPoll(delayMs = POLL_INTERVAL_MS) {
+      stopPolling();
+      pollTimer = setTimeout(() => loadJobs(), delayMs);
+    }
+
+    function renderActiveProgress(activeJobs) {
+      const wrap = document.getElementById("job-progress-wrap");
+      const sidebarJob = document.getElementById("sidebar-job-note");
+
+      if (!activeJobs.length) {
+        wrap.classList.remove("active");
+        wrap.innerHTML = "";
+        sidebarJob.style.display = "none";
+        sidebarJob.textContent = "";
+        return;
+      }
+
+      sidebarJob.style.display = "block";
+      sidebarJob.textContent = `Indexing ${activeJobs.length} job(s)...`;
+
+      wrap.classList.add("active");
+      wrap.innerHTML = activeJobs.map((j) => {
+        const unit = j.origin === "folder" ? "file" : "page";
+        const hasTotal = j.total_pages > 0;
+        const pct = hasTotal ? Math.min(100, Math.round((j.current_page / j.total_pages) * 100)) : 12;
+        const indeterminate = !hasTotal || j.status === "queued";
+        const progressLabel = hasTotal ? `${j.current_page}/${j.total_pages} ${unit}(s) (${pct}%)` : (j.status === "queued" ? "Queued" : "Preparing...");
+        return `
+          <div class="job-progress-card">
+            <div class="job-progress-head">
+              <strong class="mono" style="word-break:break-word;">${escapeHtml(j.filename)}</strong>
+              <span class="badge ${escapeHtml(j.status)}">${escapeHtml(j.status)}</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill ${indeterminate ? "indeterminate" : ""}" style="width:${indeterminate ? (j.status === "queued" ? 8 : 22) : pct}%;"></div>
+            </div>
+            <div class="job-progress-meta">
+              <span>${escapeHtml(j.message || "Processing in background...")}</span>
+              <span class="mono">${escapeHtml(progressLabel)} · OCR: ${j.ocr_pages || 0} · Chunks: ${j.chunks_indexed || 0}</span>
+            </div>
+          </div>`;
+      }).join("");
+    }
+
+    function renderJobsTable(jobs) {
+      const tbody = document.getElementById("jobs-tbody");
+      if (!tbody) return;
+      if (!jobs.length) {
+        tbody.innerHTML = `<tr><td colspan="7" class="empty">No background indexing jobs recorded yet.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = jobs.map((j) => {
+        const unit = j.origin === "folder" ? "file(s)" : "page(s)";
+        const progressText = j.total_pages > 0 ? `${j.current_page}/${j.total_pages} ${unit}` : "—";
+        const detailText = j.error ? `${j.error}` : (j.message || "—");
+        const detailStyle = j.status === "failed" ? "color:var(--blocked);" : "color:var(--text-secondary);";
+        return `
+          <tr>
+            <td class="mono" style="font-size:12.5px; word-break:break-word;"><strong>${escapeHtml(j.filename)}</strong></td>
+            <td><span class="badge ${escapeHtml(j.status)}">${escapeHtml(j.status)}</span></td>
+            <td class="mono" style="font-size:12px;">${escapeHtml(progressText)}</td>
+            <td class="mono" style="font-size:12px;">${j.ocr_pages || 0}</td>
+            <td class="mono" style="font-size:12px;">${j.chunks_indexed || 0}</td>
+            <td style="font-size:12.5px; max-width:340px; ${detailStyle}">${escapeHtml(detailText)}</td>
+            <td class="mono" style="font-size:12px; color:var(--text-muted); white-space:nowrap;">${fmtTime(j.updated_at)}</td>
+          </tr>`;
+      }).join("");
+    }
+
+    async function loadJobs() {
+      const ws = currentWs;
+      try {
+        const data = await safeJsonFetch(`/api/jobs?workspace=${encodeURIComponent(ws)}&limit=12`);
+        if (ws !== currentWs) return;
+        pollErrorCount = 0;
+
+        const jobs = data.jobs || [];
+        const tracked = trackedJobIdsByWs[ws] || (trackedJobIdsByWs[ws] = new Set());
+        const activeJobs = [];
+        let completedAny = false;
+        let lastToast = null;
+
+        jobs.forEach((j) => {
+          if (j.status === "queued" || j.status === "processing") {
+            tracked.add(j.job_id);
+            activeJobs.push(j);
+          } else if (tracked.has(j.job_id)) {
+            tracked.delete(j.job_id);
+            if (j.status === "completed") {
+              completedAny = true;
+              lastToast = { type: "ok", text: `${j.filename}: ${j.message || "Indexing complete."}` };
+            } else if (j.status === "failed") {
+              lastToast = { type: "err", text: `${j.filename}: ${j.error || j.message || "Indexing failed."}` };
+            }
+          }
+        });
+
+        renderActiveProgress(activeJobs);
+        renderJobsTable(jobs);
+
+        if (lastToast) {
+          showToast(lastToast.type, lastToast.text);
+        }
+
+        if (completedAny) {
+          await loadOverview();
+          await refreshSuggestions();
+          if (document.getElementById("view-docs").classList.contains("active")) {
+            await loadDocs();
+          }
+        }
+
+        if (activeJobs.length > 0 || tracked.size > 0) {
+          scheduleNextPoll(POLL_INTERVAL_MS);
+        } else {
+          stopPolling();
+        }
+      } catch (err) {
+        const tracked = trackedJobIdsByWs[ws];
+        if (tracked && tracked.size > 0 && pollErrorCount < MAX_POLL_ERRORS) {
+          pollErrorCount += 1;
+          showToast("info", `Reconnecting to background job status (${pollErrorCount}/${MAX_POLL_ERRORS})... ${err.message}`);
+          scheduleNextPoll(4000);
+        } else if (tracked && tracked.size > 0) {
+          stopPolling();
+          showToast("err", `Lost contact while checking job progress: ${err.message}. Click Refresh in Recent Indexing Jobs.`);
+        }
+      }
+    }
+
     async function loadDocs() {
       const tbody = document.getElementById("docs-tbody");
       try {
-        const res = await fetch(`/api/documents?workspace=${encodeURIComponent(currentWs)}`);
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Failed to load documents.");
+        const data = await safeJsonFetch(`/api/documents?workspace=${encodeURIComponent(currentWs)}`);
         const docs = data.documents || [];
         document.getElementById("docs-count-badge").textContent = `${docs.length} file(s)`;
         if (!docs.length) {
@@ -973,26 +1212,19 @@
     }
 
     async function syncRealFolder() {
-      const toast = document.getElementById("upload-toast");
       const btn = document.getElementById("sync-btn");
-      toast.className = "toast";
+      showToast("", "");
       btn.disabled = true;
-      btn.textContent = "Syncing...";
+      btn.textContent = "Queueing...";
       try {
-        const res = await fetch(`/api/sync-folder?workspace=${encodeURIComponent(currentWs)}`, { method: "POST" });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Folder sync failed.");
-        const errDetail = data.errors && data.errors.length
-          ? ` · ${data.errors.length} error(s): ${data.errors.map((e) => `${e.file} (${e.error})`).join(", ")}`
-          : "";
-        toast.className = data.errors && data.errors.length && !data.indexed.length && !data.updated.length ? "toast err" : "toast ok";
-        toast.textContent = `Synced ${data.folder}: ${data.indexed.length} new, ${data.updated.length} updated, ${data.skipped.length} unchanged${errDetail}.`;
-        await loadDocs();
-        await loadOverview();
-        await refreshSuggestions();
+        const data = await safeJsonFetch(`/api/sync-folder?workspace=${encodeURIComponent(currentWs)}`, { method: "POST" });
+        if (data.job_id) {
+          trackedJobIdsByWs[currentWs].add(data.job_id);
+        }
+        showToast("info", data.message || "Folder sync queued in background. Tracking progress below...");
+        await loadJobs();
       } catch (err) {
-        toast.className = "toast err";
-        toast.textContent = err.message;
+        showToast("err", err.message);
       } finally {
         btn.disabled = false;
         btn.textContent = "Sync real_data Folder";
@@ -1000,39 +1232,67 @@
     }
 
     async function uploadSelectedFile() {
-      const toast = document.getElementById("upload-toast");
       const btn = document.getElementById("upload-btn");
-      toast.className = "toast";
+      showToast("", "");
       const files = Array.from(fileInput.files || []);
       if (!files.length) {
-        toast.className = "toast err";
-        toast.textContent = "Select one or more .pdf, .txt, .md, .csv, or .json files first.";
+        showToast("err", "Select one or more .pdf, .txt, .md, .csv, or .json files first.");
         return;
       }
-      btn.disabled = true;
-      btn.textContent = "Indexing...";
-      let okCount = 0;
+
+      const maxBytes = runtimeLimits.max_upload_mb * 1024 * 1024;
+      const validFiles = [];
       const errs = [];
+
+      for (const file of files) {
+        const lower = file.name.toLowerCase();
+        const hasValidExt = SUPPORTED_EXTS.some((ext) => lower.endsWith(ext));
+        if (!hasValidExt) {
+          errs.push(`${file.name}: Unsupported file format`);
+        } else if (file.size === 0) {
+          errs.push(`${file.name}: Empty file (0 bytes)`);
+        } else if (file.size > maxBytes) {
+          errs.push(`${file.name}: Exceeds ${runtimeLimits.max_upload_mb} MB limit`);
+        } else {
+          validFiles.push(file);
+        }
+      }
+
+      if (!validFiles.length) {
+        showToast("err", errs.join("; "));
+        return;
+      }
+
+      btn.disabled = true;
+      let queuedCount = 0;
+
       try {
-        for (const file of files) {
+        for (let i = 0; i < validFiles.length; i++) {
+          const file = validFiles[i];
+          btn.textContent = `Uploading ${i + 1}/${validFiles.length}...`;
           const formData = new FormData();
           formData.append("file", file);
           formData.append("workspace", currentWs);
-          const res = await fetch("/api/upload", { method: "POST", body: formData });
-          const data = await res.json();
-          if (!res.ok) errs.push(`${file.name}: ${data.detail || "Failed"}`);
-          else okCount += 1;
+          try {
+            const data = await safeJsonFetch("/api/upload", { method: "POST", body: formData });
+            if (data.job_id) {
+              trackedJobIdsByWs[currentWs].add(data.job_id);
+            }
+            queuedCount += 1;
+          } catch (err) {
+            errs.push(`${file.name}: ${err.message}`);
+          }
         }
-        toast.className = errs.length && !okCount ? "toast err" : "toast ok";
-        toast.textContent = `Indexed ${okCount} file(s)` + (errs.length ? ` · Errors: ${errs.join("; ")}` : ".");
-        fileInput.value = "";
-        updateSelectedFileLabel();
-        await loadDocs();
-        await loadOverview();
-        await refreshSuggestions();
-      } catch (err) {
-        toast.className = "toast err";
-        toast.textContent = err.message;
+
+        if (queuedCount > 0) {
+          const errSuffix = errs.length ? ` · Skipped/Errors: ${errs.join("; ")}` : "";
+          showToast("info", `Queued ${queuedCount} file(s) for background indexing. Live progress updates below...${errSuffix}`);
+          fileInput.value = "";
+          updateSelectedFileLabel();
+          await loadJobs();
+        } else {
+          showToast("err", errs.join("; ") || "Upload failed.");
+        }
       } finally {
         btn.disabled = false;
         btn.textContent = "Upload & Index";
@@ -1041,9 +1301,7 @@
 
     async function inspectDoc(id) {
       try {
-        const res = await fetch(`/api/documents/${id}/chunks`);
-        if (!res.ok) return;
-        const data = await res.json();
+        const data = await safeJsonFetch(`/api/documents/${id}/chunks`);
         document.getElementById("modal-title").textContent = `${data.document.filename} (${data.chunks.length} chunks)`;
         document.getElementById("modal-body").innerHTML = data.chunks
           .map((c) => `
@@ -1055,8 +1313,8 @@
             </div>`)
           .join("");
         document.getElementById("chunk-modal").classList.add("open");
-      } catch {
-        // Ignore transient modal fetch failure
+      } catch (err) {
+        showToast("err", `Could not inspect document: ${err.message}`);
       }
     }
 
@@ -1070,10 +1328,14 @@
         ? `Remove "${name}" from ${wsLabel}'s search index? (The original file in real_data/${currentWs}/ will stay untouched.)`
         : `Delete "${name}" from ${wsLabel}?`;
       if (!confirm(msg)) return;
-      await fetch(`/api/documents/${id}`, { method: "DELETE" });
-      await loadDocs();
-      await loadOverview();
-      await refreshSuggestions();
+      try {
+        await safeJsonFetch(`/api/documents/${id}`, { method: "DELETE" });
+        await loadDocs();
+        await loadOverview();
+        await refreshSuggestions();
+      } catch (err) {
+        showToast("err", `Delete failed: ${err.message}`);
+      }
     }
 
     function setLogFilter(status) {
@@ -1091,9 +1353,7 @@
       const q = document.getElementById("log-search").value.trim();
       const tbody = document.getElementById("logs-tbody");
       try {
-        const res = await fetch(`/api/logs?workspace=${encodeURIComponent(currentWs)}&status=${encodeURIComponent(currentLogFilter)}&q=${encodeURIComponent(q)}&limit=100`);
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Failed to load logs.");
+        const data = await safeJsonFetch(`/api/logs?workspace=${encodeURIComponent(currentWs)}&status=${encodeURIComponent(currentLogFilter)}&q=${encodeURIComponent(q)}&limit=100`);
         cachedLogs = data.logs || [];
         if (!cachedLogs.length) {
           tbody.innerHTML = `<tr><td colspan="6" class="empty">No matching audit logs found.</td></tr>`;
@@ -1140,9 +1400,13 @@
     async function clearLogs() {
       const wsLabel = workspaces[currentWs] ? workspaces[currentWs].label : currentWs;
       if (!confirm(`Clear all audit logs for ${wsLabel}?`)) return;
-      await fetch(`/api/logs?workspace=${encodeURIComponent(currentWs)}`, { method: "DELETE" });
-      await loadLogs();
-      await loadOverview();
+      try {
+        await safeJsonFetch(`/api/logs?workspace=${encodeURIComponent(currentWs)}`, { method: "DELETE" });
+        await loadLogs();
+        await loadOverview();
+      } catch (err) {
+        alert(`Could not clear logs: ${err.message}`);
+      }
     }
 
     async function runEval() {
@@ -1150,9 +1414,7 @@
       btn.disabled = true;
       btn.textContent = "Running Suite...";
       try {
-        const res = await fetch(`/api/eval?workspace=${encodeURIComponent(currentWs)}`, { method: "POST" });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Benchmark failed.");
+        const data = await safeJsonFetch(`/api/eval?workspace=${encodeURIComponent(currentWs)}`, { method: "POST" });
         const rows = (data.results || []).map((r) => `
           <tr>
             <td><span class="badge ${r.passed ? "PASS" : "FAIL"}">${r.passed ? "PASS" : "FAIL"}</span></td>
