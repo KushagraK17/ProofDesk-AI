@@ -1728,6 +1728,23 @@
         width: 100%;
       }
     }
+    /* ===== SAGE THEME START ===== */
+:root, html[data-theme="light"]{
+  --bg:#f4f6f1; --surface:#fefffc; --surface-subtle:#edf1e9; --surface-hover:#e5ebdf;
+  --border:#dce3d5; --border-strong:#c3cfba; --text:#1f2a22; --muted:#546257;
+  --accent:#3f6b52; --accent-hover:#325641; --accent-soft:#e3eee5; --accent-border:#b7d0bd;
+  --btn-primary-bg:#3f6b52; --btn-primary-hover:#325641;
+}
+html[data-theme="dark"]{
+  --bg:#101511; --surface:#171e19; --surface-subtle:#1d2620; --surface-hover:#253029;
+  --border:#2b382f; --border-strong:#3c4d41; --text:#eef3ec; --muted:#a9b8ac;
+  --accent:#9cc5a8; --accent-hover:#b9d8c1; --accent-soft:#223329; --accent-border:#3f5c49;
+  --btn-primary-bg:#3f6b52; --btn-primary-hover:#4c7d61;
+}
+.sidebar{background:var(--surface-subtle);}
+.hero-card{background:var(--accent-soft); border-color:var(--accent-border);}
+.kpi-card{border-top:3px solid var(--accent);}
+/* ===== SAGE THEME END ===== */
   </style>
 </head>
 <body>
