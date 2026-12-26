@@ -2012,7 +2012,6 @@ def _prepare_text_for_llm(text: str, tags: Tuple[str, ...]) -> str:
         cleaned = _sanitize_xml_tag_content(cleaned, tag)
     return cleaned
 
-
 def _call_llm_messages(
     messages: List[Dict[str, str]],
     max_tokens: int = 450,
@@ -2025,7 +2024,7 @@ def _call_llm_messages(
     payload = {
         "model": OPENAI_MODEL,
         "temperature": temperature,
-        "max_tokens": max_tokens,
+        "max_tokens": max(max_tokens, 1500),
         "messages": messages,
     }
     req = urllib.request.Request(
@@ -2034,19 +2033,23 @@ def _call_llm_messages(
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {OPENAI_API_KEY}",
+            "User-Agent": "ProofRailAI/2.3",
         },
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=max(timeout, 45)) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         content = data["choices"][0]["message"]["content"]
         return content.strip() if isinstance(content, str) else None
-    except (urllib.error.URLError, KeyError, IndexError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
-        print(f"[LLM WARN] Request failed: {type(exc).__name__}", flush=True)
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "ignore")[:300]
+        print(f"[LLM WARN] HTTP {exc.code}: {body}", flush=True)
         return None
-
-
+    except (urllib.error.URLError, KeyError, IndexError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+        print(f"[LLM WARN] Request failed: {type(exc).__name__}: {exc}", flush=True)
+        return None
+    
 def call_optional_llm(
     question: str,
     chunks: List[Dict[str, Any]],
