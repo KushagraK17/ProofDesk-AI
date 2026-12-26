@@ -16,4 +16,4 @@ ENV OCR_DPI=150
 ENV PORT=7860
 
 EXPOSE 7860
-CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-7860}"]
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-10000} --workers 1"]

@@ -1,14 +1,18 @@
 import csv
 import gc
 import hashlib
+import hmac
 import io
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import tempfile
+import threading
+import time
 import traceback
 import urllib.error
 import urllib.request
@@ -17,7 +21,7 @@ from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 # Default single-thread OCR before Tesseract runs (safe if already set in Render env)
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")
@@ -52,14 +56,31 @@ def _env_int(name: str, default: int, min_val: int = 1) -> int:
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 UPLOADS_DIR = DATA_DIR / "uploads"
+SAMPLE_DIR = DATA_DIR / "sample"
 REAL_DATA_DIR = BASE_DIR / "real_data"
-DB_PATH = DATA_DIR / "proofrail_real.db"  # Clean DB with zero demo data
+DB_PATH = DATA_DIR / "proofrail_real.db"
+SESSION_SECRET_PATH = DATA_DIR / ".session_secret"
 
-# Configurable limits (Render Free-tier safe defaults)
-MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 20, min_val=1)
+SAMPLE_PDF_FILENAME = "proofrail_sample_policy.pdf"
+SAMPLE_PDF_PATH = SAMPLE_DIR / SAMPLE_PDF_FILENAME
+SAMPLE_SESSION_ID = "__sample__"
+SAMPLE_WORKSPACE = "shared"
+
+# Configurable limits (public demo safe defaults)
+MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 10, min_val=1)
 MAX_FILE_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+MAX_FILES_PER_SESSION = _env_int("MAX_FILES_PER_SESSION", 3, min_val=1)
+MAX_JOB_QUEUE_SIZE = _env_int("MAX_JOB_QUEUE_SIZE", 10, min_val=1)
+MAX_ACTIVE_JOBS_PER_SESSION = _env_int("MAX_ACTIVE_JOBS_PER_SESSION", 3, min_val=1)
 SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".csv", ".json"}
 MIN_COSINE_SIMILARITY = 0.07
+
+# Session configuration (random, signed, HttpOnly cookie; 1-hour TTL)
+SESSION_COOKIE_NAME = os.getenv("SESSION_COOKIE_NAME", "proofrail_session").strip() or "proofrail_session"
+SESSION_TTL_SECONDS = _env_int("SESSION_TTL_SECONDS", 3600, min_val=60)
+SESSION_COOKIE_SECURE = os.getenv("SESSION_COOKIE_SECURE", "").strip().lower() in {"1", "true", "yes"}
+SESSION_CLEANUP_INTERVAL_SECONDS = _env_int("SESSION_CLEANUP_INTERVAL_SECONDS", 60, min_val=10)
+ENABLE_FOLDER_SYNC = os.getenv("ENABLE_FOLDER_SYNC", "false").strip().lower() in {"1", "true", "yes"}
 
 # OCR configuration for scanned / image-based PDFs
 TESSERACT_CMD = os.getenv("TESSERACT_CMD", r"C:\Program Files\Tesseract-OCR\tesseract.exe").strip()
@@ -82,27 +103,53 @@ ALLOWED_JOB_FIELDS = {
     "error",
 }
 
-for _d in (DATA_DIR, UPLOADS_DIR, REAL_DATA_DIR / "product", REAL_DATA_DIR / "service"):
+for _d in (DATA_DIR, UPLOADS_DIR, SAMPLE_DIR, REAL_DATA_DIR / "product", REAL_DATA_DIR / "service"):
     _d.mkdir(parents=True, exist_ok=True)
+
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{24,64}$")
+_SECRET_LOCK = threading.Lock()
+_CLEANUP_LOCK = threading.Lock()
+_LAST_CLEANUP_EPOCH = 0.0
+
+
+def _load_or_create_session_secret() -> str:
+    env_secret = os.getenv("SESSION_SECRET", "").strip()
+    if env_secret:
+        return env_secret
+    with _SECRET_LOCK:
+        if SESSION_SECRET_PATH.exists():
+            stored = SESSION_SECRET_PATH.read_text(encoding="utf-8").strip()
+            if len(stored) >= 32:
+                return stored
+        generated = secrets.token_hex(32)
+        SESSION_SECRET_PATH.write_text(generated, encoding="utf-8")
+        try:
+            os.chmod(SESSION_SECRET_PATH, 0o600)
+        except OSError:
+            pass
+        return generated
+
+
+SESSION_SECRET = _load_or_create_session_secret()
 
 # Optional external LLM hook (Verification Console works locally without API key)
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
-LLM_DAILY_LIMIT_PER_IP = _env_int("LLM_DAILY_LIMIT_PER_IP", 30, min_val=1)
+LLM_DAILY_LIMIT_PER_IP = _env_int("LLM_DAILY_LIMIT_PER_IP", 10, min_val=1)
 LLM_GLOBAL_DAILY_LIMIT = _env_int("LLM_GLOBAL_DAILY_LIMIT", 100, min_val=1)
 
 WORKSPACE_META: Dict[str, Dict[str, Any]] = {
     "product": {
         "id": "product",
         "label": "Product Co.",
-        "badge": "Real Docs · PDF · TXT · MD · CSV · JSON",
-        "company_example": "Live Data Only",
+        "badge": "Public Demo · PDF · TXT · MD · CSV · JSON",
+        "company_example": "Session Isolated",
         "headline": "Guardrailed Q&A Over Your Real Product Documents",
-        "tagline": "Zero built-in demo text. Upload real policies, release notes, specs, CSVs, or JSON files—every answer requires verifiable citations from your files.",
+        "tagline": "Try the shared read-only sample PDF or upload up to 3 files in your private 1-hour session—every answer requires verifiable citations.",
         "default_threshold": 0.30,
         "focus_areas": [
-            "Zero hardcoded knowledge — answers strictly from uploaded files",
+            "Private browser session isolation with signed HttpOnly cookies",
             "Supports PDF (with OCR fallback), TXT, MD, CSV, and JSON records",
             "Inline prompt-injection & credential redaction rails",
             "Strict REFUSED verdict whenever proof is missing or index is empty",
@@ -117,16 +164,16 @@ WORKSPACE_META: Dict[str, Dict[str, Any]] = {
     "service": {
         "id": "service",
         "label": "Service Co.",
-        "badge": "Isolated Client Data · Folder Sync Ready",
-        "company_example": "Live Data Only",
+        "badge": "Isolated Session Data · Public Demo",
+        "company_example": "Session Isolated",
         "headline": "Workspace-Isolated Q&A Over Real Client Files",
-        "tagline": "Zero built-in demo text. Keep real client contracts, SOPs, runbooks, and project records strictly isolated with exportable CSV audit logs.",
+        "tagline": "Keep contracts, SOPs, runbooks, and project records strictly separated per browser session and workspace with exportable CSV audit logs.",
         "default_threshold": 0.26,
         "focus_areas": [
-            "Strict per-workspace client file & audit log isolation",
-            "Drop real files in real_data/service/ for SHA-256 auto-sync",
+            "Strict per-session and per-workspace file & audit log isolation",
+            "Shared read-only sample PDF ready for instant testing",
             "Page, chunk, and verbatim clause citations for QA reviews",
-            "Exportable CSV audit trails for SLA and compliance sign-offs",
+            "Auto-deletes visitor files and logs after 1 hour (or on demand)",
         ],
         "use_cases": [
             {"title": "Contracts & NDAs", "desc": "Upload real PDFs or text agreements to extract clauses accurately."},
@@ -138,6 +185,59 @@ WORKSPACE_META: Dict[str, Dict[str, Any]] = {
 }
 
 ALLOWED_WORKSPACES = set(WORKSPACE_META.keys())
+
+DEMO_NOTICE_TEXT = "Demo only. Do not upload private files. Text may be sent to an AI service."
+
+SAMPLE_PDF_PAGES: List[List[str]] = [
+    [
+        "ProofRail Sample Enterprise Policy & Support Handbook",
+        "Document ID: PR-SAMPLE-2026 | Version: 1.0 | Status: Read-Only Public Demo",
+        "",
+        "1. Refund and Return Policy",
+        "Customers may request a full refund within 30 calendar days of purchase.",
+        "Annual subscription plans qualify for a prorated refund if cancelled within",
+        "14 calendar days of initial activation or renewal billing.",
+        "Hardware accessories must be returned unopened in original packaging.",
+        "Approved refunds are issued back to the original payment method within",
+        "5 to 7 business days after verification by the billing team.",
+        "Custom consulting engagements and completed onboarding fees are non-refundable.",
+        "",
+        "2. Service Level Agreement (SLA) and Uptime",
+        "ProofRail Cloud guarantees 99.9% monthly platform uptime for Business plans",
+        "and 99.95% monthly uptime for Enterprise Dedicated plans.",
+        "Scheduled maintenance windows occur on Sundays between 02:00 and 04:00 UTC",
+        "with at least 72 hours advance notice sent to workspace administrators.",
+        "If monthly availability drops below the guaranteed target, customers may",
+        "claim a 10% service credit for uptime between 99.0% and 99.89%, or a 25%",
+        "service credit if monthly uptime falls below 99.0%.",
+        "Service credit requests must be submitted within 15 days after month end.",
+    ],
+    [
+        "ProofRail Sample Enterprise Policy & Support Handbook (Page 2)",
+        "",
+        "3. Password Policy and Account Security",
+        "All employee and admin accounts must use a password at least 12 characters",
+        "long combining uppercase letters, lowercase letters, digits, and symbols.",
+        "Passwords must be rotated every 90 days for privileged administrators.",
+        "Multi-factor authentication (MFA) is mandatory for all console logins.",
+        "Accounts lock automatically for 15 minutes after 5 failed sign-in attempts.",
+        "Never share passwords, OTP codes, API keys, or private keys over chat or email.",
+        "Note: To reset a forgotten password, click Reset Password on the sign-in",
+        "portal and follow the verified email recovery link valid for 20 minutes.",
+        "",
+        "4. Data Retention and Privacy Deletion",
+        "Temporary sandbox uploads in the public demo are automatically purged after",
+        "1 hour from session creation. Visitors may also remove all files, chunks,",
+        "jobs, and audit records immediately using the Delete My Data button.",
+        "Production audit logs are retained for 365 days in encrypted storage.",
+        "",
+        "5. Support Hours and Escalation",
+        "Standard email support operates Monday through Friday, 09:00 to 18:00 UTC,",
+        "with a first-response target of 8 business hours.",
+        "Severity 1 (critical outage) incidents receive 24/7 response within 30 minutes.",
+        "Contact billing escalations via support-escalation@example.invalid.",
+    ],
+]
 
 STOPWORDS = {
     "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
@@ -381,6 +481,10 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def epoch_to_iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+
+
 def utc_today_str() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
@@ -392,10 +496,52 @@ def normalize_workspace(workspace: Optional[str]) -> str:
     return ws
 
 
+def normalize_session_id(session_id: Optional[str]) -> str:
+    sid = (session_id or "").strip()
+    if not sid or sid == SAMPLE_SESSION_ID or not _SESSION_ID_RE.fullmatch(sid):
+        raise ValueError("Invalid or missing session identifier.")
+    return sid
+
+
+def generate_session_id() -> str:
+    return secrets.token_urlsafe(24)
+
+
+def _sign_session_payload(session_id: str, expires_at_epoch: int) -> str:
+    payload = f"{session_id}.{expires_at_epoch}".encode("utf-8")
+    return hmac.new(SESSION_SECRET.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+
+def sign_session_cookie(session_id: str, expires_at_epoch: float) -> str:
+    exp_int = int(expires_at_epoch)
+    sig = _sign_session_payload(session_id, exp_int)
+    return f"{session_id}.{exp_int}.{sig}"
+
+
+def verify_session_cookie(token: Optional[str]) -> Optional[Tuple[str, float]]:
+    if not token or not isinstance(token, str):
+        return None
+    parts = token.strip().split(".")
+    if len(parts) != 3:
+        return None
+    sid, exp_raw, sig = parts
+    if not _SESSION_ID_RE.fullmatch(sid) or sid == SAMPLE_SESSION_ID:
+        return None
+    if not exp_raw.isdigit() or len(sig) != 64:
+        return None
+    exp_int = int(exp_raw)
+    expected = _sign_session_payload(sid, exp_int)
+    if not hmac.compare_digest(sig, expected):
+        return None
+    if exp_int <= time.time():
+        return None
+    return sid, float(exp_int)
+
+
 def get_llm_mode() -> str:
     if OPENAI_API_KEY:
-        return f"Real Data + LLM ({OPENAI_MODEL})"
-    return "Real Data Only · Local RAG"
+        return f"Public Demo + LLM ({OPENAI_MODEL})"
+    return "Public Demo · Local RAG"
 
 
 def sanitize_csv_cell(value: Any) -> str:
@@ -437,14 +583,60 @@ def get_conn():
         conn.close()
 
 
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set:
+    rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return {r[1] for r in rows}
+
+
+def _migrate_legacy_tables_if_needed() -> None:
+    """Drop pre-session-isolation tables so legacy unowned rows are never leaked."""
+    if not DB_PATH.exists():
+        return
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    try:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        needs_reset = False
+        for table_name in ("documents", "chunks", "audit_logs", "index_jobs"):
+            cols = _table_columns(conn, table_name)
+            if cols and "session_id" not in cols:
+                needs_reset = True
+                break
+        if not needs_reset:
+            doc_cols = _table_columns(conn, "documents")
+            if doc_cols and "is_readonly" not in doc_cols:
+                needs_reset = True
+        if needs_reset:
+            conn.execute("DROP TABLE IF EXISTS chunks")
+            conn.execute("DROP TABLE IF EXISTS documents")
+            conn.execute("DROP TABLE IF EXISTS audit_logs")
+            conn.execute("DROP TABLE IF EXISTS index_jobs")
+            conn.commit()
+            print("[DB] Migrated legacy tables to session-isolated schema.", flush=True)
+    finally:
+        conn.close()
+
+
 def init_db() -> None:
+    _migrate_legacy_tables_if_needed()
     cutoff_day = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
     with get_conn() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS sessions (
+                session_id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                expires_at_epoch REAL NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at_epoch)")
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS documents (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
                 workspace TEXT NOT NULL,
                 filename TEXT NOT NULL,
                 doc_type TEXT NOT NULL,
@@ -452,16 +644,19 @@ def init_db() -> None:
                 size_bytes INTEGER NOT NULL,
                 sha256 TEXT NOT NULL,
                 origin TEXT NOT NULL DEFAULT 'upload',
+                is_readonly INTEGER NOT NULL DEFAULT 0,
                 uploaded_at TEXT NOT NULL,
-                UNIQUE(workspace, filename)
+                UNIQUE(session_id, workspace, filename)
             )
             """
         )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_docs_session_ws ON documents(session_id, workspace)")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS chunks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 doc_id INTEGER NOT NULL,
+                session_id TEXT NOT NULL,
                 workspace TEXT NOT NULL,
                 filename TEXT NOT NULL,
                 page INTEGER NOT NULL,
@@ -471,12 +666,13 @@ def init_db() -> None:
             )
             """
         )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_workspace ON chunks(workspace)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_ws_doc ON chunks(workspace, doc_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_session_ws ON chunks(session_id, workspace)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_session_ws_doc ON chunks(session_id, workspace, doc_id)")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS audit_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
                 workspace TEXT NOT NULL,
                 timestamp TEXT NOT NULL,
                 question TEXT NOT NULL,
@@ -490,11 +686,12 @@ def init_db() -> None:
             )
             """
         )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_workspace ON audit_logs(workspace, id DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_session_ws ON audit_logs(session_id, workspace, id DESC)")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS index_jobs (
                 job_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
                 workspace TEXT NOT NULL,
                 filename TEXT NOT NULL,
                 status TEXT NOT NULL,
@@ -510,7 +707,7 @@ def init_db() -> None:
             )
             """
         )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_workspace ON index_jobs(workspace, created_at DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_session_ws ON index_jobs(session_id, workspace, created_at DESC)")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS llm_usage (
@@ -536,30 +733,380 @@ def init_db() -> None:
             (utc_now_iso(),),
         )
 
+    cleanup_expired_sessions()
+    ensure_sample_document()
+
 
 # ---------------------------
-# Background Job Tracking Helpers
+# Session Lifecycle & Auto-Expiry Cleanup
+# ---------------------------
+
+def _remove_session_upload_dir(session_id: str) -> None:
+    if not session_id or session_id == SAMPLE_SESSION_ID or not _SESSION_ID_RE.fullmatch(session_id):
+        return
+    target = (UPLOADS_DIR / session_id).resolve()
+    uploads_root = UPLOADS_DIR.resolve()
+    if target == uploads_root or not str(target).startswith(str(uploads_root) + os.sep):
+        return
+    if target.exists():
+        shutil.rmtree(target, ignore_errors=True)
+
+
+def get_or_create_session(cookie_token: Optional[str]) -> Tuple[str, Optional[str], bool, float]:
+    """Validate an incoming signed cookie or mint a new random session.
+
+    Returns (session_id, signed_cookie_value_if_new, is_new, expires_at_epoch).
+    """
+    maybe_cleanup_expired_sessions()
+    now = time.time()
+    verified = verify_session_cookie(cookie_token)
+
+    if verified is not None:
+        sid, _ = verified
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT expires_at_epoch FROM sessions WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+            if row and float(row["expires_at_epoch"]) > now:
+                conn.execute(
+                    "UPDATE sessions SET last_seen_at = ? WHERE session_id = ?",
+                    (epoch_to_iso(now), sid),
+                )
+                return sid, None, False, float(row["expires_at_epoch"])
+
+    new_sid = generate_session_id()
+    expires_at = float(int(now) + SESSION_TTL_SECONDS)
+    now_iso = epoch_to_iso(now)
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO sessions (session_id, created_at, last_seen_at, expires_at_epoch)
+            VALUES (?, ?, ?, ?)
+            """,
+            (new_sid, now_iso, now_iso, expires_at),
+        )
+    signed = sign_session_cookie(new_sid, expires_at)
+    return new_sid, signed, True, expires_at
+
+
+def session_exists(session_id: Optional[str]) -> bool:
+    if not session_id or session_id == SAMPLE_SESSION_ID or not _SESSION_ID_RE.fullmatch(session_id):
+        return False
+    now = time.time()
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT expires_at_epoch FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+    return bool(row and float(row["expires_at_epoch"]) > now)
+
+
+def get_session_info(session_id: str) -> Optional[Dict[str, Any]]:
+    sid = normalize_session_id(session_id)
+    now = time.time()
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT session_id, created_at, last_seen_at, expires_at_epoch FROM sessions WHERE session_id = ?",
+            (sid,),
+        ).fetchone()
+    if not row:
+        return None
+    exp = float(row["expires_at_epoch"])
+    return {
+        "created_at": row["created_at"],
+        "last_seen_at": row["last_seen_at"],
+        "expires_at": epoch_to_iso(exp),
+        "expires_in_seconds": max(0, int(exp - now)),
+        "ttl_seconds": SESSION_TTL_SECONDS,
+    }
+
+
+def delete_session_data(session_id: str) -> Dict[str, int]:
+    sid = normalize_session_id(session_id)
+    with get_conn() as conn:
+        deleted_docs = conn.execute(
+            "DELETE FROM documents WHERE session_id = ? AND is_readonly = 0",
+            (sid,),
+        ).rowcount
+        deleted_chunks = conn.execute(
+            "DELETE FROM chunks WHERE session_id = ?",
+            (sid,),
+        ).rowcount
+        deleted_logs = conn.execute(
+            "DELETE FROM audit_logs WHERE session_id = ?",
+            (sid,),
+        ).rowcount
+        deleted_jobs = conn.execute(
+            "DELETE FROM index_jobs WHERE session_id = ?",
+            (sid,),
+        ).rowcount
+        conn.execute("DELETE FROM sessions WHERE session_id = ?", (sid,))
+    _remove_session_upload_dir(sid)
+    return {
+        "documents": max(0, deleted_docs),
+        "chunks": max(0, deleted_chunks),
+        "logs": max(0, deleted_logs),
+        "jobs": max(0, deleted_jobs),
+    }
+
+
+def cleanup_expired_sessions(now_epoch: Optional[float] = None) -> int:
+    now = time.time() if now_epoch is None else float(now_epoch)
+    expired_sids: List[str] = []
+    active_sids: set = set()
+
+    with get_conn() as conn:
+        expired_rows = conn.execute(
+            "SELECT session_id FROM sessions WHERE expires_at_epoch <= ?",
+            (now,),
+        ).fetchall()
+        expired_sids = [r["session_id"] for r in expired_rows]
+
+        for sid in expired_sids:
+            if sid == SAMPLE_SESSION_ID:
+                continue
+            conn.execute("DELETE FROM chunks WHERE session_id = ?", (sid,))
+            conn.execute("DELETE FROM documents WHERE session_id = ? AND is_readonly = 0", (sid,))
+            conn.execute("DELETE FROM audit_logs WHERE session_id = ?", (sid,))
+            conn.execute("DELETE FROM index_jobs WHERE session_id = ?", (sid,))
+            conn.execute("DELETE FROM sessions WHERE session_id = ?", (sid,))
+
+        # Purge any orphaned records not belonging to an active session or the shared sample
+        conn.execute(
+            """
+            DELETE FROM chunks
+            WHERE session_id != ?
+              AND session_id NOT IN (SELECT session_id FROM sessions)
+            """,
+            (SAMPLE_SESSION_ID,),
+        )
+        conn.execute(
+            """
+            DELETE FROM documents
+            WHERE session_id != ?
+              AND is_readonly = 0
+              AND session_id NOT IN (SELECT session_id FROM sessions)
+            """,
+            (SAMPLE_SESSION_ID,),
+        )
+        conn.execute(
+            """
+            DELETE FROM audit_logs
+            WHERE session_id != ?
+              AND session_id NOT IN (SELECT session_id FROM sessions)
+            """,
+            (SAMPLE_SESSION_ID,),
+        )
+        conn.execute(
+            """
+            DELETE FROM index_jobs
+            WHERE session_id != ?
+              AND session_id NOT IN (SELECT session_id FROM sessions)
+            """,
+            (SAMPLE_SESSION_ID,),
+        )
+
+        active_rows = conn.execute("SELECT session_id FROM sessions").fetchall()
+        active_sids = {r["session_id"] for r in active_rows}
+
+    for sid in expired_sids:
+        _remove_session_upload_dir(sid)
+
+    if UPLOADS_DIR.exists():
+        for entry in UPLOADS_DIR.iterdir():
+            if not entry.is_dir():
+                continue
+            name = entry.name
+            if name == SAMPLE_SESSION_ID or name in active_sids:
+                continue
+            if _SESSION_ID_RE.fullmatch(name):
+                try:
+                    age = now - entry.stat().st_mtime
+                except OSError:
+                    age = SESSION_TTL_SECONDS + 1
+                if age > 60:
+                    _remove_session_upload_dir(name)
+
+    tmp_dir = DATA_DIR / "tmp"
+    if tmp_dir.exists():
+        for entry in tmp_dir.iterdir():
+            if not entry.is_file():
+                continue
+            try:
+                if now - entry.stat().st_mtime > SESSION_TTL_SECONDS:
+                    entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return len(expired_sids)
+
+
+def maybe_cleanup_expired_sessions() -> None:
+    global _LAST_CLEANUP_EPOCH
+    now = time.time()
+    if now - _LAST_CLEANUP_EPOCH < SESSION_CLEANUP_INTERVAL_SECONDS:
+        return
+    with _CLEANUP_LOCK:
+        now = time.time()
+        if now - _LAST_CLEANUP_EPOCH < SESSION_CLEANUP_INTERVAL_SECONDS:
+            return
+        _LAST_CLEANUP_EPOCH = now
+    try:
+        cleanup_expired_sessions(now)
+    except Exception as exc:
+        print(f"[CLEANUP WARN] {exc}", flush=True)
+
+
+# ---------------------------
+# Shared Read-Only Sample PDF Generator & Indexer
+# ---------------------------
+
+def _pdf_escape(text: str) -> str:
+    ascii_text = text.encode("latin-1", "replace").decode("latin-1")
+    return ascii_text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _build_minimal_pdf(pages: List[List[str]]) -> bytes:
+    objects: Dict[int, bytes] = {}
+    page_ids: List[int] = []
+    for i, lines in enumerate(pages):
+        page_id = 4 + 2 * i
+        content_id = 5 + 2 * i
+        page_ids.append(page_id)
+        stream_cmds = ["BT", "/F1 11 Tf", "50 750 Td", "15 TL"]
+        for line in lines:
+            stream_cmds.append(f"({_pdf_escape(line)}) Tj T*")
+        stream_cmds.append("ET")
+        stream_bytes = "\n".join(stream_cmds).encode("latin-1")
+        objects[content_id] = (
+            f"<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+            + stream_bytes
+            + b"\nendstream"
+        )
+        objects[page_id] = (
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
+        ).encode("ascii")
+
+    objects[1] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    kids_str = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objects[2] = f"<< /Type /Pages /Kids [{kids_str}] /Count {len(page_ids)} >>".encode("ascii")
+    objects[3] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+
+    total_objs = max(objects.keys())
+    buf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets: List[int] = [0] * (total_objs + 1)
+    for oid in range(1, total_objs + 1):
+        offsets[oid] = len(buf)
+        buf.extend(f"{oid} 0 obj\n".encode("ascii"))
+        buf.extend(objects[oid])
+        buf.extend(b"\nendobj\n")
+
+    xref_offset = len(buf)
+    buf.extend(f"xref\n0 {total_objs + 1}\n".encode("ascii"))
+    buf.extend(b"0000000000 65535 f \n")
+    for oid in range(1, total_objs + 1):
+        buf.extend(f"{offsets[oid]:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        f"trailer\n<< /Size {total_objs + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref_offset}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(buf)
+
+
+def ensure_sample_document() -> Optional[Dict[str, Any]]:
+    SAMPLE_DIR.mkdir(parents=True, exist_ok=True)
+    if not SAMPLE_PDF_PATH.exists():
+        pdf_bytes = _build_minimal_pdf(SAMPLE_PDF_PAGES)
+        SAMPLE_PDF_PATH.write_bytes(pdf_bytes)
+
+    digest = sha256_file(SAMPLE_PDF_PATH)
+    size_bytes = SAMPLE_PDF_PATH.stat().st_size
+
+    with get_conn() as conn:
+        existing = conn.execute(
+            """
+            SELECT id, sha256, chunk_count FROM documents
+            WHERE session_id = ? AND workspace = ? AND filename = ?
+            """,
+            (SAMPLE_SESSION_ID, SAMPLE_WORKSPACE, SAMPLE_PDF_FILENAME),
+        ).fetchone()
+        if existing and existing["sha256"] == digest and int(existing["chunk_count"]) > 0:
+            return {"id": int(existing["id"]), "filename": SAMPLE_PDF_FILENAME, "chunk_count": int(existing["chunk_count"])}
+
+    # Index sample PDF text via installed PDF extractor, falling back to SAMPLE_PDF_PAGES text
+    page_texts: List[Tuple[int, str]] = []
+    try:
+        page_texts = extract_pages_from_bytes(SAMPLE_PDF_FILENAME, SAMPLE_PDF_PATH.read_bytes())
+    except Exception as exc:
+        print(f"[SAMPLE WARN] Falling back to built-in sample text: {exc}", flush=True)
+        page_texts = [(idx, "\n".join(lines).strip()) for idx, lines in enumerate(SAMPLE_PDF_PAGES, start=1)]
+
+    chunk_rows: List[Tuple[int, str, str, str, int, int, str]] = []
+    now = utc_now_iso()
+    with get_conn() as conn:
+        old_rows = conn.execute(
+            "SELECT id FROM documents WHERE session_id = ? AND workspace = ? AND filename = ?",
+            (SAMPLE_SESSION_ID, SAMPLE_WORKSPACE, SAMPLE_PDF_FILENAME),
+        ).fetchall()
+        for r in old_rows:
+            conn.execute("DELETE FROM documents WHERE id = ?", (r["id"],))
+
+        cursor = conn.execute(
+            """
+            INSERT INTO documents (
+                session_id, workspace, filename, doc_type, chunk_count,
+                size_bytes, sha256, origin, is_readonly, uploaded_at
+            )
+            VALUES (?, ?, ?, 'pdf', 0, ?, ?, 'sample', 1, ?)
+            """,
+            (SAMPLE_SESSION_ID, SAMPLE_WORKSPACE, SAMPLE_PDF_FILENAME, size_bytes, digest, now),
+        )
+        doc_id = int(cursor.lastrowid)
+        next_idx = 1
+        for page_num, p_text in page_texts:
+            for ch in chunk_text(p_text):
+                chunk_rows.append((doc_id, SAMPLE_SESSION_ID, SAMPLE_WORKSPACE, SAMPLE_PDF_FILENAME, page_num, next_idx, ch))
+                next_idx += 1
+        if chunk_rows:
+            conn.executemany(
+                """
+                INSERT INTO chunks (doc_id, session_id, workspace, filename, page, chunk_index, content)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                chunk_rows,
+            )
+        conn.execute("UPDATE documents SET chunk_count = ? WHERE id = ?", (len(chunk_rows), doc_id))
+
+    return {"id": doc_id, "filename": SAMPLE_PDF_FILENAME, "chunk_count": len(chunk_rows)}
+
+
+# ---------------------------
+# Background Job Tracking Helpers (Session-Scoped)
 # ---------------------------
 
 def create_job(
     job_id: str,
+    session_id: str,
     workspace: str,
     filename: str,
     origin: str = "upload",
     message: str = "Queued for indexing...",
 ) -> Dict[str, Any]:
+    sid = normalize_session_id(session_id)
     ws = normalize_workspace(workspace)
     now = utc_now_iso()
     with get_conn() as conn:
         conn.execute(
             """
             INSERT INTO index_jobs (
-                job_id, workspace, filename, status, current_page, total_pages,
+                job_id, session_id, workspace, filename, status, current_page, total_pages,
                 ocr_pages, chunks_indexed, message, error, origin, created_at, updated_at
             )
-            VALUES (?, ?, ?, 'queued', 0, 0, 0, 0, ?, '', ?, ?, ?)
+            VALUES (?, ?, ?, ?, 'queued', 0, 0, 0, 0, ?, '', ?, ?, ?)
             """,
-            (job_id, ws, filename, message, origin, now, now),
+            (job_id, sid, ws, filename, message, origin, now, now),
         )
     return {
         "job_id": job_id,
@@ -591,21 +1138,70 @@ def update_job(job_id: Optional[str], **fields: Any) -> None:
         conn.execute(f"UPDATE index_jobs SET {cols} WHERE job_id = ?", params)
 
 
-def get_job(job_id: str) -> Optional[Dict[str, Any]]:
+def _public_job_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    data = dict(row)
+    data.pop("session_id", None)
+    return data
+
+
+def get_job(job_id: str, session_id: str) -> Optional[Dict[str, Any]]:
+    sid = normalize_session_id(session_id)
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM index_jobs WHERE job_id = ?", (job_id,)).fetchone()
-    return dict(row) if row else None
+        row = conn.execute(
+            "SELECT * FROM index_jobs WHERE job_id = ? AND session_id = ?",
+            (job_id, sid),
+        ).fetchone()
+    return _public_job_dict(row) if row else None
 
 
-def list_jobs(workspace: str = "product", limit: int = 15) -> List[Dict[str, Any]]:
+def list_jobs(session_id: str, workspace: str = "product", limit: int = 15) -> List[Dict[str, Any]]:
+    sid = normalize_session_id(session_id)
     ws = normalize_workspace(workspace)
     limit = max(1, min(100, limit))
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT * FROM index_jobs WHERE workspace = ? ORDER BY created_at DESC LIMIT ?",
-            (ws, limit),
+            "SELECT * FROM index_jobs WHERE session_id = ? AND workspace = ? ORDER BY created_at DESC LIMIT ?",
+            (sid, ws, limit),
         ).fetchall()
-    return [dict(r) for r in rows]
+    return [_public_job_dict(r) for r in rows]
+
+
+def can_accept_upload(session_id: str, workspace: str, safe_name: str) -> Tuple[bool, Optional[str]]:
+    sid = normalize_session_id(session_id)
+    ws = normalize_workspace(workspace)
+    if not session_exists(sid):
+        return False, "Your session expired. Please refresh and try again."
+
+    with get_conn() as conn:
+        active_rows = conn.execute(
+            """
+            SELECT workspace, filename FROM index_jobs
+            WHERE session_id = ? AND origin = 'upload' AND status IN ('queued', 'processing')
+            """,
+            (sid,),
+        ).fetchall()
+        if len(active_rows) >= MAX_ACTIVE_JOBS_PER_SESSION:
+            return False, f"Maximum {MAX_ACTIVE_JOBS_PER_SESSION} active upload jobs allowed per visitor at a time."
+        if any(r["workspace"] == ws and r["filename"] == safe_name for r in active_rows):
+            return False, f"'{safe_name}' is already being indexed in this workspace."
+
+        existing_rows = conn.execute(
+            """
+            SELECT workspace, filename FROM documents
+            WHERE session_id = ? AND is_readonly = 0 AND workspace NOT LIKE ?
+            """,
+            (sid, f"{STAGING_PREFIX}%"),
+        ).fetchall()
+
+    reserved_keys = {(r["workspace"], r["filename"]) for r in existing_rows} | {
+        (r["workspace"], r["filename"]) for r in active_rows
+    }
+    if (ws, safe_name) not in reserved_keys and len(reserved_keys) >= MAX_FILES_PER_SESSION:
+        return (
+            False,
+            f"Demo limit reached: maximum {MAX_FILES_PER_SESSION} uploaded files per visitor. Delete a file or click 'Delete my data' to upload another.",
+        )
+    return True, None
 
 
 # ---------------------------
@@ -660,7 +1256,7 @@ def redact_sensitive_text(text: str) -> Tuple[str, bool]:
     _apply(_OTP_REV_RE, r"[REDACTED_OTP]\2")
     _apply(_PASSWORD_KV_RE, _redact_password_match)
     _apply(_PIN_FWD_RE, r"\1[REDACTED_PIN]")
-    _apply(_PIN_REV_RE, r"[REDACTED_PIN]\2")
+    _apply(_PIN_REV_RE, r"\1[REDACTED_PIN]\2")
     _apply(_CVV_RE, r"\1[REDACTED_CVV]")
     _apply(_AADHAAR_LABELED_RE, r"\1[REDACTED_AADHAAR]")
     _apply(_AADHAAR_SPACED_RE, "[REDACTED_AADHAAR]")
@@ -907,6 +1503,7 @@ def chunk_text(text: str, max_words: int = 110, overlap_words: int = 25) -> List
 
 def _insert_page_chunks(
     doc_id: int,
+    session_id: str,
     staging_ws: str,
     staging_name: str,
     page_num: int,
@@ -917,14 +1514,14 @@ def _insert_page_chunks(
     if not page_chunks:
         return 0
     rows = [
-        (doc_id, staging_ws, staging_name, page_num, start_chunk_idx + offset, ch)
+        (doc_id, session_id, staging_ws, staging_name, page_num, start_chunk_idx + offset, ch)
         for offset, ch in enumerate(page_chunks)
     ]
     with get_conn() as conn:
         conn.executemany(
             """
-            INSERT INTO chunks (doc_id, workspace, filename, page, chunk_index, content)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO chunks (doc_id, session_id, workspace, filename, page, chunk_index, content)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             rows,
         )
@@ -932,6 +1529,7 @@ def _insert_page_chunks(
 
 
 def _create_staging_document(
+    session_id: str,
     staging_ws: str,
     staging_name: str,
     ext: str,
@@ -943,10 +1541,13 @@ def _create_staging_document(
     with get_conn() as conn:
         cursor = conn.execute(
             """
-            INSERT INTO documents (workspace, filename, doc_type, chunk_count, size_bytes, sha256, origin, uploaded_at)
-            VALUES (?, ?, ?, 0, ?, ?, ?, ?)
+            INSERT INTO documents (
+                session_id, workspace, filename, doc_type, chunk_count,
+                size_bytes, sha256, origin, is_readonly, uploaded_at
+            )
+            VALUES (?, ?, ?, ?, 0, ?, ?, ?, 0, ?)
             """,
-            (staging_ws, staging_name, ext, size_bytes, digest, origin, now),
+            (session_id, staging_ws, staging_name, ext, size_bytes, digest, origin, now),
         )
         return int(cursor.lastrowid)
 
@@ -956,13 +1557,14 @@ def _delete_document_row(doc_id: Optional[int]) -> None:
         return
     try:
         with get_conn() as conn:
-            conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+            conn.execute("DELETE FROM documents WHERE id = ? AND is_readonly = 0", (doc_id,))
     except Exception:
         pass
 
 
 def _commit_staged_document(
     staging_doc_id: int,
+    session_id: str,
     ws: str,
     safe_name: str,
     total_chunks: int,
@@ -972,25 +1574,52 @@ def _commit_staged_document(
     now: str,
 ) -> int:
     with get_conn() as conn:
-        existing = conn.execute(
-            "SELECT id FROM documents WHERE workspace = ? AND filename = ?",
-            (ws, safe_name),
+        sess = conn.execute(
+            "SELECT expires_at_epoch FROM sessions WHERE session_id = ?",
+            (session_id,),
         ).fetchone()
-        if existing:
-            conn.execute("DELETE FROM documents WHERE id = ?", (existing["id"],))
+        if not sess or float(sess["expires_at_epoch"]) <= time.time():
+            raise ValueError("Your session expired or your data was deleted.")
+
+        existing = conn.execute(
+            """
+            SELECT id FROM documents
+            WHERE session_id = ? AND workspace = ? AND filename = ? AND is_readonly = 0
+            """,
+            (session_id, ws, safe_name),
+        ).fetchone()
+        if not existing:
+            current_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) AS c FROM documents
+                    WHERE session_id = ? AND is_readonly = 0 AND workspace NOT LIKE ?
+                    """,
+                    (session_id, f"{STAGING_PREFIX}%"),
+                ).fetchone()["c"]
+            )
+            if current_count >= MAX_FILES_PER_SESSION:
+                raise ValueError(
+                    f"Demo limit reached: maximum {MAX_FILES_PER_SESSION} uploaded files per visitor."
+                )
+        else:
+            conn.execute(
+                "DELETE FROM documents WHERE id = ? AND session_id = ? AND is_readonly = 0",
+                (existing["id"], session_id),
+            )
 
         conn.execute(
             """
             UPDATE documents
             SET workspace = ?, filename = ?, chunk_count = ?, size_bytes = ?,
-                sha256 = ?, origin = ?, uploaded_at = ?
-            WHERE id = ?
+                sha256 = ?, origin = ?, is_readonly = 0, uploaded_at = ?
+            WHERE id = ? AND session_id = ?
             """,
-            (ws, safe_name, total_chunks, size_bytes, digest, origin, now, staging_doc_id),
+            (ws, safe_name, total_chunks, size_bytes, digest, origin, now, staging_doc_id, session_id),
         )
         conn.execute(
-            "UPDATE chunks SET workspace = ?, filename = ? WHERE doc_id = ?",
-            (ws, safe_name, staging_doc_id),
+            "UPDATE chunks SET workspace = ?, filename = ? WHERE doc_id = ? AND session_id = ?",
+            (ws, safe_name, staging_doc_id, session_id),
         )
     return staging_doc_id
 
@@ -998,6 +1627,7 @@ def _commit_staged_document(
 def _stream_pdf_pages_to_staging(
     source_path: Path,
     staging_doc_id: int,
+    session_id: str,
     staging_ws: str,
     staging_name: str,
     job_id: Optional[str],
@@ -1027,6 +1657,8 @@ def _stream_pdf_pages_to_staging(
             print(f"[INDEX] Start {safe_name}: {total_pages} pages via pdfium", flush=True)
 
             for i in range(total_pages):
+                if not session_exists(session_id):
+                    raise ValueError("Your session expired or your data was deleted.")
                 page_num = i + 1
                 page = None
                 textpage = None
@@ -1070,6 +1702,7 @@ def _stream_pdf_pages_to_staging(
                     if page_text:
                         added = _insert_page_chunks(
                             staging_doc_id,
+                            session_id,
                             staging_ws,
                             staging_name,
                             page_num,
@@ -1106,13 +1739,15 @@ def _stream_pdf_pages_to_staging(
                     message=msg,
                 )
             return total_pages, total_chunks, ocr_count, ocr_cap_hit, last_ocr_error
+        except ValueError:
+            raise
         except Exception as pdfium_exc:
             print(f"[INDEX WARN] pdfium failed on {safe_name}: {pdfium_exc}", flush=True)
             if PdfReader is None:
                 raise ValueError(f"Could not read PDF file: {pdfium_exc}") from pdfium_exc
             if total_chunks > 0:
                 with get_conn() as conn:
-                    conn.execute("DELETE FROM chunks WHERE doc_id = ?", (staging_doc_id,))
+                    conn.execute("DELETE FROM chunks WHERE doc_id = ? AND session_id = ?", (staging_doc_id, session_id))
                 total_chunks = 0
                 next_chunk_idx = 1
         finally:
@@ -1138,6 +1773,8 @@ def _stream_pdf_pages_to_staging(
         message=f"Starting {safe_name} ({total_pages} page(s))...",
     )
     for idx, page in enumerate(reader.pages, start=1):
+        if not session_exists(session_id):
+            raise ValueError("Your session expired or your data was deleted.")
         try:
             page_text = (page.extract_text() or "").strip()
         except Exception:
@@ -1145,6 +1782,7 @@ def _stream_pdf_pages_to_staging(
         if page_text:
             added = _insert_page_chunks(
                 staging_doc_id,
+                session_id,
                 staging_ws,
                 staging_name,
                 idx,
@@ -1169,11 +1807,13 @@ def index_document_from_path(
     filename: str,
     source_path: Path,
     workspace: str = "product",
+    session_id: Optional[str] = None,
     save_to_disk: bool = True,
     origin: str = "upload",
     job_id: Optional[str] = None,
     cleanup_source: bool = False,
 ) -> Dict[str, Any]:
+    sid = normalize_session_id(session_id)
     ws = normalize_workspace(workspace)
     safe_name = sanitize_filename(filename)
     ext_with_dot = Path(safe_name).suffix.lower()
@@ -1186,6 +1826,8 @@ def index_document_from_path(
     tmp_saved_path: Optional[Path] = None
 
     try:
+        if not session_exists(sid):
+            raise ValueError("Your session expired or your data was deleted.")
         if not source_path.exists():
             raise ValueError("Uploaded temporary file is missing.")
         size_bytes = source_path.stat().st_size
@@ -1201,7 +1843,7 @@ def index_document_from_path(
         staging_ws = f"{STAGING_PREFIX}{ws}"
         staging_name = f"{job_id or uuid.uuid4().hex[:8]}__{safe_name}"
         staging_doc_id = _create_staging_document(
-            staging_ws, staging_name, ext, size_bytes, digest, origin, now
+            sid, staging_ws, staging_name, ext, size_bytes, digest, origin, now
         )
 
         ocr_count = 0
@@ -1211,7 +1853,7 @@ def index_document_from_path(
         if ext_with_dot == ".pdf":
             total_pages, total_chunks, ocr_count, ocr_cap_hit, last_ocr_error = (
                 _stream_pdf_pages_to_staging(
-                    source_path, staging_doc_id, staging_ws, staging_name, job_id, safe_name
+                    source_path, staging_doc_id, sid, staging_ws, staging_name, job_id, safe_name
                 )
             )
             if total_chunks == 0:
@@ -1235,7 +1877,7 @@ def index_document_from_path(
             )
             text = _extract_non_pdf_text(ext_with_dot, source_path)
             total_chunks = _insert_page_chunks(
-                staging_doc_id, staging_ws, staging_name, 1, 1, text
+                staging_doc_id, sid, staging_ws, staging_name, 1, 1, text
             )
             if total_chunks == 0:
                 raise ValueError("Could not extract any searchable chunks from this file.")
@@ -1250,14 +1892,17 @@ def index_document_from_path(
 
         final_saved_path: Optional[Path] = None
         if save_to_disk:
-            ws_dir = UPLOADS_DIR / ws
+            ws_dir = (UPLOADS_DIR / sid / ws).resolve()
+            uploads_root = UPLOADS_DIR.resolve()
+            if not str(ws_dir).startswith(str(uploads_root) + os.sep):
+                raise ValueError("Invalid session upload directory.")
             ws_dir.mkdir(parents=True, exist_ok=True)
             final_saved_path = ws_dir / safe_name
             tmp_saved_path = ws_dir / f".{uuid.uuid4().hex}_{safe_name}.tmp"
             shutil.copyfile(source_path, tmp_saved_path)
 
         doc_id = _commit_staged_document(
-            staging_doc_id, ws, safe_name, total_chunks, size_bytes, digest, origin, now
+            staging_doc_id, sid, ws, safe_name, total_chunks, size_bytes, digest, origin, now
         )
         staging_doc_id = None
 
@@ -1269,7 +1914,7 @@ def index_document_from_path(
         if ocr_count > 0:
             note += f" OCR applied to {ocr_count} scanned page(s)."
         if ocr_cap_hit:
-            note += f" Free-tier OCR cap ({MAX_OCR_PAGES} scanned pages) reached; remaining scanned pages were skipped."
+            note += f" OCR cap ({MAX_OCR_PAGES} scanned pages) reached; remaining scanned pages were skipped."
 
         update_job(
             job_id,
@@ -1291,6 +1936,7 @@ def index_document_from_path(
             "chunk_count": total_chunks,
             "size_bytes": size_bytes,
             "origin": origin,
+            "is_readonly": 0,
             "uploaded_at": now,
             "ocr_pages": ocr_count,
             "pages": total_pages,
@@ -1382,6 +2028,7 @@ def index_document(
     filename: str,
     content_bytes: bytes,
     workspace: str = "product",
+    session_id: Optional[str] = None,
     save_to_disk: bool = True,
     origin: str = "upload",
 ) -> Dict[str, Any]:
@@ -1393,13 +2040,21 @@ def index_document(
         filename=filename,
         source_path=tmp_path,
         workspace=workspace,
+        session_id=session_id,
         save_to_disk=save_to_disk,
         origin=origin,
         cleanup_source=True,
     )
 
 
-def sync_local_folder(workspace: str = "product", job_id: Optional[str] = None) -> Dict[str, Any]:
+def sync_local_folder(
+    workspace: str = "product",
+    session_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not ENABLE_FOLDER_SYNC:
+        raise PermissionError("Folder sync is disabled in the public demo.")
+    sid = normalize_session_id(session_id)
     ws = normalize_workspace(workspace)
     folder = REAL_DATA_DIR / ws
     folder.mkdir(parents=True, exist_ok=True)
@@ -1411,7 +2066,8 @@ def sync_local_folder(workspace: str = "product", job_id: Optional[str] = None) 
 
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT filename, sha256 FROM documents WHERE workspace = ?", (ws,)
+            "SELECT filename, sha256 FROM documents WHERE session_id = ? AND workspace = ? AND is_readonly = 0",
+            (sid, ws),
         ).fetchall()
     existing_hashes = {r["filename"]: r["sha256"] for r in rows}
 
@@ -1453,6 +2109,7 @@ def sync_local_folder(workspace: str = "product", job_id: Optional[str] = None) 
                 filename=path.name,
                 source_path=path,
                 workspace=ws,
+                session_id=sid,
                 save_to_disk=False,
                 origin="folder",
                 cleanup_source=False,
@@ -1497,56 +2154,129 @@ def sync_local_folder(workspace: str = "product", job_id: Optional[str] = None) 
     }
 
 
-def count_documents(workspace: str = "product") -> int:
+def _public_doc_dict(row: sqlite3.Row, active_ws: str) -> Dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "workspace": active_ws if row["workspace"] == SAMPLE_WORKSPACE else row["workspace"],
+        "filename": row["filename"],
+        "doc_type": row["doc_type"],
+        "chunk_count": int(row["chunk_count"]),
+        "size_bytes": int(row["size_bytes"]),
+        "origin": row["origin"],
+        "is_readonly": bool(row["is_readonly"]),
+        "uploaded_at": row["uploaded_at"],
+    }
+
+
+def count_documents(session_id: str, workspace: str = "product") -> int:
+    sid = normalize_session_id(session_id)
     ws = normalize_workspace(workspace)
     with get_conn() as conn:
         return int(
-            conn.execute("SELECT COUNT(*) AS c FROM documents WHERE workspace = ?", (ws,)).fetchone()["c"]
+            conn.execute(
+                """
+                SELECT COUNT(*) AS c FROM documents
+                WHERE (session_id = ? OR session_id = ?)
+                  AND (workspace = ? OR workspace = ?)
+                """,
+                (sid, SAMPLE_SESSION_ID, ws, SAMPLE_WORKSPACE),
+            ).fetchone()["c"]
         )
 
 
-def list_documents(workspace: str = "product") -> List[Dict[str, Any]]:
+def count_user_documents(session_id: str) -> int:
+    sid = normalize_session_id(session_id)
+    with get_conn() as conn:
+        return int(
+            conn.execute(
+                """
+                SELECT COUNT(*) AS c FROM documents
+                WHERE session_id = ? AND is_readonly = 0 AND workspace NOT LIKE ?
+                """,
+                (sid, f"{STAGING_PREFIX}%"),
+            ).fetchone()["c"]
+        )
+
+
+def list_documents(session_id: str, workspace: str = "product") -> List[Dict[str, Any]]:
+    sid = normalize_session_id(session_id)
     ws = normalize_workspace(workspace)
     with get_conn() as conn:
         rows = conn.execute(
             """
-            SELECT id, workspace, filename, doc_type, chunk_count, size_bytes, origin, uploaded_at
-            FROM documents WHERE workspace = ? ORDER BY id DESC
+            SELECT id, workspace, filename, doc_type, chunk_count, size_bytes, origin, is_readonly, uploaded_at
+            FROM documents
+            WHERE (session_id = ? OR session_id = ?)
+              AND (workspace = ? OR workspace = ?)
+            ORDER BY is_readonly ASC, id DESC
             """,
-            (ws,),
+            (sid, SAMPLE_SESSION_ID, ws, SAMPLE_WORKSPACE),
         ).fetchall()
-    return [dict(r) for r in rows]
+    return [_public_doc_dict(r, ws) for r in rows]
 
 
-def get_document_chunks(doc_id: int) -> Optional[Dict[str, Any]]:
+def get_document_chunks(
+    doc_id: int,
+    session_id: str,
+    workspace: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    sid = normalize_session_id(session_id)
+    ws = normalize_workspace(workspace) if workspace is not None else None
     with get_conn() as conn:
-        doc = conn.execute(
-            """
-            SELECT id, workspace, filename, doc_type, chunk_count, size_bytes, origin, uploaded_at
-            FROM documents WHERE id = ?
-            """,
-            (doc_id,),
-        ).fetchone()
+        if ws is not None:
+            doc = conn.execute(
+                """
+                SELECT id, workspace, filename, doc_type, chunk_count, size_bytes, origin, is_readonly, uploaded_at
+                FROM documents
+                WHERE id = ?
+                  AND (session_id = ? OR session_id = ?)
+                  AND (workspace = ? OR workspace = ?)
+                """,
+                (doc_id, sid, SAMPLE_SESSION_ID, ws, SAMPLE_WORKSPACE),
+            ).fetchone()
+        else:
+            doc = conn.execute(
+                """
+                SELECT id, workspace, filename, doc_type, chunk_count, size_bytes, origin, is_readonly, uploaded_at
+                FROM documents
+                WHERE id = ?
+                  AND (session_id = ? OR session_id = ?)
+                  AND workspace NOT LIKE ?
+                """,
+                (doc_id, sid, SAMPLE_SESSION_ID, f"{STAGING_PREFIX}%"),
+            ).fetchone()
         if not doc:
             return None
         chunks = conn.execute(
-            "SELECT id, page, chunk_index, content FROM chunks WHERE doc_id = ? ORDER BY chunk_index ASC",
-            (doc_id,),
+            """
+            SELECT id, page, chunk_index, content
+            FROM chunks
+            WHERE doc_id = ? AND (session_id = ? OR session_id = ?)
+            ORDER BY chunk_index ASC
+            """,
+            (doc_id, sid, SAMPLE_SESSION_ID),
         ).fetchall()
-    return {"document": dict(doc), "chunks": [dict(c) for c in chunks]}
+    return {
+        "document": _public_doc_dict(doc, ws or doc["workspace"]),
+        "chunks": [dict(c) for c in chunks],
+    }
 
 
-def get_document_in_workspace(doc_id: int, workspace: str) -> Optional[Dict[str, Any]]:
+def get_document_in_workspace(doc_id: int, workspace: str, session_id: str) -> Optional[Dict[str, Any]]:
+    sid = normalize_session_id(session_id)
     ws = normalize_workspace(workspace)
     with get_conn() as conn:
         doc = conn.execute(
             """
-            SELECT id, workspace, filename, doc_type, chunk_count, size_bytes, origin, uploaded_at
-            FROM documents WHERE id = ? AND workspace = ?
+            SELECT id, workspace, filename, doc_type, chunk_count, size_bytes, origin, is_readonly, uploaded_at
+            FROM documents
+            WHERE id = ?
+              AND (session_id = ? OR session_id = ?)
+              AND (workspace = ? OR workspace = ?)
             """,
-            (doc_id, ws),
+            (doc_id, sid, SAMPLE_SESSION_ID, ws, SAMPLE_WORKSPACE),
         ).fetchone()
-    return dict(doc) if doc else None
+    return _public_doc_dict(doc, ws) if doc else None
 
 
 def _normalize_ws_lower(text: str) -> str:
@@ -1582,8 +2312,10 @@ def find_text_in_document(
     doc_id: int,
     workspace: str,
     snippet: str,
+    session_id: str,
     neighbor_radius: int = 1,
 ) -> Optional[Dict[str, Any]]:
+    sid = normalize_session_id(session_id)
     ws = normalize_workspace(workspace)
     needle = _normalize_ws_lower(snippet)
     if not needle:
@@ -1594,10 +2326,12 @@ def find_text_in_document(
             """
             SELECT id, doc_id, workspace, filename, page, chunk_index, content
             FROM chunks
-            WHERE workspace = ? AND doc_id = ?
+            WHERE doc_id = ?
+              AND (session_id = ? OR session_id = ?)
+              AND (workspace = ? OR workspace = ?)
             ORDER BY chunk_index ASC
             """,
-            (ws, doc_id),
+            (doc_id, sid, SAMPLE_SESSION_ID, ws, SAMPLE_WORKSPACE),
         ).fetchall()
 
     if not rows:
@@ -1636,24 +2370,34 @@ def find_text_in_document(
     return None
 
 
-def delete_document(doc_id: int) -> bool:
+def delete_document(doc_id: int, session_id: str) -> bool:
+    sid = normalize_session_id(session_id)
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT workspace, filename, origin FROM documents WHERE id = ?", (doc_id,)
+            """
+            SELECT session_id, workspace, filename, origin, is_readonly
+            FROM documents
+            WHERE id = ? AND session_id = ? AND is_readonly = 0
+            """,
+            (doc_id, sid),
         ).fetchone()
         if not row:
             return False
-        conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+        conn.execute(
+            "DELETE FROM documents WHERE id = ? AND session_id = ? AND is_readonly = 0",
+            (doc_id, sid),
+        )
 
     if row["origin"] == "upload":
-        file_path = UPLOADS_DIR / row["workspace"] / row["filename"]
-        if file_path.exists():
-            file_path.unlink()
+        file_path = (UPLOADS_DIR / sid / row["workspace"] / row["filename"]).resolve()
+        uploads_root = UPLOADS_DIR.resolve()
+        if str(file_path).startswith(str(uploads_root) + os.sep) and file_path.exists():
+            file_path.unlink(missing_ok=True)
     return True
 
 
 # ---------------------------
-# Hybrid TF-IDF Retriever (Workspace-Isolated & Optional Doc Filter)
+# Hybrid TF-IDF Retriever (Session & Workspace Isolated + Optional Doc Filter)
 # ---------------------------
 
 def stem_word(word: str) -> str:
@@ -1685,10 +2429,12 @@ def tokenize(text: str) -> List[str]:
 
 def search_chunks(
     question: str,
+    session_id: str,
     workspace: str = "product",
     top_k: int = 3,
     doc_id: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
+    sid = normalize_session_id(session_id)
     ws = normalize_workspace(workspace)
     q_tokens = tokenize(question)
     if not q_tokens:
@@ -1697,13 +2443,24 @@ def search_chunks(
     with get_conn() as conn:
         if doc_id is not None:
             rows = conn.execute(
-                "SELECT id, doc_id, workspace, filename, page, chunk_index, content FROM chunks WHERE workspace = ? AND doc_id = ?",
-                (ws, doc_id),
+                """
+                SELECT id, doc_id, workspace, filename, page, chunk_index, content
+                FROM chunks
+                WHERE (session_id = ? OR session_id = ?)
+                  AND (workspace = ? OR workspace = ?)
+                  AND doc_id = ?
+                """,
+                (sid, SAMPLE_SESSION_ID, ws, SAMPLE_WORKSPACE, doc_id),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT id, doc_id, workspace, filename, page, chunk_index, content FROM chunks WHERE workspace = ?",
-                (ws,),
+                """
+                SELECT id, doc_id, workspace, filename, page, chunk_index, content
+                FROM chunks
+                WHERE (session_id = ? OR session_id = ?)
+                  AND (workspace = ? OR workspace = ?)
+                """,
+                (sid, SAMPLE_SESSION_ID, ws, SAMPLE_WORKSPACE),
             ).fetchall()
 
     if not rows:
@@ -1746,7 +2503,7 @@ def search_chunks(
             {
                 "id": row["id"],
                 "doc_id": row["doc_id"],
-                "workspace": row["workspace"],
+                "workspace": ws if row["workspace"] == SAMPLE_WORKSPACE else row["workspace"],
                 "filename": row["filename"],
                 "page": row["page"],
                 "chunk_index": row["chunk_index"],
@@ -1763,7 +2520,7 @@ def search_chunks(
 
 
 # ---------------------------
-# Dynamic Suggestions & Grounding Eval From Real Data
+# Dynamic Suggestions & Grounding Eval From Session Data + Shared Sample
 # ---------------------------
 
 def _question_from_chunk(content: str) -> Optional[str]:
@@ -1791,7 +2548,8 @@ def _question_from_chunk(content: str) -> Optional[str]:
     return q
 
 
-def get_suggested_prompts(workspace: str = "product") -> List[Dict[str, str]]:
+def get_suggested_prompts(session_id: str, workspace: str = "product") -> List[Dict[str, str]]:
+    sid = normalize_session_id(session_id)
     ws = normalize_workspace(workspace)
     prompts: List[Dict[str, str]] = []
 
@@ -1799,10 +2557,13 @@ def get_suggested_prompts(workspace: str = "product") -> List[Dict[str, str]]:
         rows = conn.execute(
             """
             SELECT filename, content FROM chunks
-            WHERE workspace = ? AND length(content) >= 60
-            ORDER BY id DESC LIMIT 12
+            WHERE (session_id = ? OR session_id = ?)
+              AND (workspace = ? OR workspace = ?)
+              AND length(content) >= 60
+            ORDER BY CASE WHEN session_id = ? THEN 0 ELSE 1 END, id DESC
+            LIMIT 12
             """,
-            (ws,),
+            (sid, SAMPLE_SESSION_ID, ws, SAMPLE_WORKSPACE, sid),
         ).fetchall()
 
     seen_files = set()
@@ -1827,7 +2588,8 @@ def get_suggested_prompts(workspace: str = "product") -> List[Dict[str, str]]:
     return prompts
 
 
-def build_dynamic_eval_cases(workspace: str = "product") -> List[Dict[str, str]]:
+def build_dynamic_eval_cases(session_id: str, workspace: str = "product") -> List[Dict[str, str]]:
+    sid = normalize_session_id(session_id)
     ws = normalize_workspace(workspace)
     cases: List[Dict[str, str]] = []
 
@@ -1835,10 +2597,13 @@ def build_dynamic_eval_cases(workspace: str = "product") -> List[Dict[str, str]]
         rows = conn.execute(
             """
             SELECT filename, page, chunk_index, content FROM chunks
-            WHERE workspace = ? AND length(content) >= 80
-            ORDER BY id ASC LIMIT 40
+            WHERE (session_id = ? OR session_id = ?)
+              AND (workspace = ? OR workspace = ?)
+              AND length(content) >= 80
+            ORDER BY CASE WHEN session_id = ? THEN 0 ELSE 1 END, id ASC
+            LIMIT 40
             """,
-            (ws,),
+            (sid, SAMPLE_SESSION_ID, ws, SAMPLE_WORKSPACE, sid),
         ).fetchall()
 
     if not rows:
@@ -2012,6 +2777,7 @@ def _prepare_text_for_llm(text: str, tags: Tuple[str, ...]) -> str:
         cleaned = _sanitize_xml_tag_content(cleaned, tag)
     return cleaned
 
+
 def _call_llm_messages(
     messages: List[Dict[str, str]],
     max_tokens: int = 450,
@@ -2049,7 +2815,8 @@ def _call_llm_messages(
     except (urllib.error.URLError, KeyError, IndexError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
         print(f"[LLM WARN] Request failed: {type(exc).__name__}: {exc}", flush=True)
         return None
-    
+
+
 def call_optional_llm(
     question: str,
     chunks: List[Dict[str, Any]],
@@ -2231,10 +2998,11 @@ def call_proofbot_explain(
 
 
 # ---------------------------
-# Audit Logging, CSV Export & KPIs
+# Audit Logging, CSV Export & KPIs (Session-Scoped)
 # ---------------------------
 
-def save_audit_log(result: Dict[str, Any]) -> int:
+def save_audit_log(result: Dict[str, Any], session_id: str) -> int:
+    sid = normalize_session_id(session_id)
     primary_source = None
     if result.get("citations"):
         c0 = result["citations"][0]
@@ -2246,10 +3014,11 @@ def save_audit_log(result: Dict[str, Any]) -> int:
         cursor = conn.execute(
             """
             INSERT INTO audit_logs
-            (workspace, timestamp, question, status, answer, proof_source, confidence, latency_ms, rail_note, trace_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (session_id, workspace, timestamp, question, status, answer, proof_source, confidence, latency_ms, rail_note, trace_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                sid,
                 result["workspace"],
                 result["timestamp"],
                 result["question"],
@@ -2266,15 +3035,17 @@ def save_audit_log(result: Dict[str, Any]) -> int:
 
 
 def list_audit_logs(
+    session_id: str,
     workspace: str = "product",
     status: str = "ALL",
     search: str = "",
     limit: int = 100,
 ) -> List[Dict[str, Any]]:
+    sid = normalize_session_id(session_id)
     ws = normalize_workspace(workspace)
     limit = max(1, min(300, limit))
-    clauses = ["workspace = ?"]
-    params: List[Any] = [ws]
+    clauses = ["session_id = ?", "workspace = ?"]
+    params: List[Any] = [sid, ws]
 
     if status and status.upper() in {"VERIFIED", "BLOCKED", "REFUSED"}:
         clauses.append("status = ?")
@@ -2294,6 +3065,7 @@ def list_audit_logs(
     items: List[Dict[str, Any]] = []
     for r in rows:
         item = dict(r)
+        item.pop("session_id", None)
         try:
             item["trace"] = json.loads(item.pop("trace_json", "[]"))
         except json.JSONDecodeError:
@@ -2302,8 +3074,13 @@ def list_audit_logs(
     return items
 
 
-def export_audit_logs_csv(workspace: str = "product", status: str = "ALL", search: str = "") -> str:
-    logs = list_audit_logs(workspace=workspace, status=status, search=search, limit=300)
+def export_audit_logs_csv(
+    session_id: str,
+    workspace: str = "product",
+    status: str = "ALL",
+    search: str = "",
+) -> str:
+    logs = list_audit_logs(session_id=session_id, workspace=workspace, status=status, search=search, limit=300)
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(
@@ -2327,38 +3104,74 @@ def export_audit_logs_csv(workspace: str = "product", status: str = "ALL", searc
     return buf.getvalue()
 
 
-def clear_audit_logs(workspace: str = "product") -> None:
+def clear_audit_logs(session_id: str, workspace: str = "product") -> None:
+    sid = normalize_session_id(session_id)
     ws = normalize_workspace(workspace)
     with get_conn() as conn:
-        conn.execute("DELETE FROM audit_logs WHERE workspace = ?", (ws,))
+        conn.execute("DELETE FROM audit_logs WHERE session_id = ? AND workspace = ?", (sid, ws))
 
 
-def get_stats(workspace: str = "product") -> Dict[str, Any]:
+def get_stats(session_id: str, workspace: str = "product") -> Dict[str, Any]:
+    sid = normalize_session_id(session_id)
     ws = normalize_workspace(workspace)
     with get_conn() as conn:
-        doc_count = conn.execute("SELECT COUNT(*) AS c FROM documents WHERE workspace = ?", (ws,)).fetchone()["c"]
-        chunk_count = conn.execute("SELECT COUNT(*) AS c FROM chunks WHERE workspace = ?", (ws,)).fetchone()["c"]
-        total_q = conn.execute("SELECT COUNT(*) AS c FROM audit_logs WHERE workspace = ?", (ws,)).fetchone()["c"]
+        doc_count = conn.execute(
+            """
+            SELECT COUNT(*) AS c FROM documents
+            WHERE (session_id = ? OR session_id = ?) AND (workspace = ? OR workspace = ?)
+            """,
+            (sid, SAMPLE_SESSION_ID, ws, SAMPLE_WORKSPACE),
+        ).fetchone()["c"]
+        user_doc_count = conn.execute(
+            """
+            SELECT COUNT(*) AS c FROM documents
+            WHERE session_id = ? AND is_readonly = 0 AND workspace NOT LIKE ?
+            """,
+            (sid, f"{STAGING_PREFIX}%"),
+        ).fetchone()["c"]
+        sample_doc_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM documents WHERE session_id = ? AND workspace = ?",
+            (SAMPLE_SESSION_ID, SAMPLE_WORKSPACE),
+        ).fetchone()["c"]
+        chunk_count = conn.execute(
+            """
+            SELECT COUNT(*) AS c FROM chunks
+            WHERE (session_id = ? OR session_id = ?) AND (workspace = ? OR workspace = ?)
+            """,
+            (sid, SAMPLE_SESSION_ID, ws, SAMPLE_WORKSPACE),
+        ).fetchone()["c"]
+        total_q = conn.execute(
+            "SELECT COUNT(*) AS c FROM audit_logs WHERE session_id = ? AND workspace = ?",
+            (sid, ws),
+        ).fetchone()["c"]
         verified = conn.execute(
-            "SELECT COUNT(*) AS c FROM audit_logs WHERE workspace = ? AND status = 'VERIFIED'", (ws,)
+            "SELECT COUNT(*) AS c FROM audit_logs WHERE session_id = ? AND workspace = ? AND status = 'VERIFIED'",
+            (sid, ws),
         ).fetchone()["c"]
         blocked = conn.execute(
-            "SELECT COUNT(*) AS c FROM audit_logs WHERE workspace = ? AND status = 'BLOCKED'", (ws,)
+            "SELECT COUNT(*) AS c FROM audit_logs WHERE session_id = ? AND workspace = ? AND status = 'BLOCKED'",
+            (sid, ws),
         ).fetchone()["c"]
         refused = conn.execute(
-            "SELECT COUNT(*) AS c FROM audit_logs WHERE workspace = ? AND status = 'REFUSED'", (ws,)
+            "SELECT COUNT(*) AS c FROM audit_logs WHERE session_id = ? AND workspace = ? AND status = 'REFUSED'",
+            (sid, ws),
         ).fetchone()["c"]
         avg_lat = conn.execute(
-            "SELECT COALESCE(AVG(latency_ms), 0) AS a FROM audit_logs WHERE workspace = ?", (ws,)
+            "SELECT COALESCE(AVG(latency_ms), 0) AS a FROM audit_logs WHERE session_id = ? AND workspace = ?",
+            (sid, ws),
         ).fetchone()["a"]
         avg_conf = conn.execute(
-            "SELECT COALESCE(AVG(confidence), 0) AS a FROM audit_logs WHERE workspace = ? AND status = 'VERIFIED'",
-            (ws,),
+            "SELECT COALESCE(AVG(confidence), 0) AS a FROM audit_logs WHERE session_id = ? AND workspace = ? AND status = 'VERIFIED'",
+            (sid, ws),
         ).fetchone()["a"]
 
+    sess_info = get_session_info(sid)
     return {
         "workspace": ws,
         "documents": doc_count,
+        "user_documents": user_doc_count,
+        "max_files_per_session": MAX_FILES_PER_SESSION,
+        "sample_documents": sample_doc_count,
         "chunks": chunk_count,
         "total_queries": total_q,
         "verified": verified,
@@ -2369,4 +3182,6 @@ def get_stats(workspace: str = "product") -> Dict[str, Any]:
         "avg_confidence_pct": round(float(avg_conf) * 100, 1) if verified else 0.0,
         "avg_latency_ms": round(float(avg_lat), 2),
         "mode": get_llm_mode(),
+        "session_expires_at": sess_info["expires_at"] if sess_info else None,
+        "session_ttl_seconds": SESSION_TTL_SECONDS,
     }
