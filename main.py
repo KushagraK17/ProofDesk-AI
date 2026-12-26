@@ -1,4 +1,5 @@
 import queue
+import re
 import tempfile
 import threading
 import time
@@ -6,7 +7,7 @@ import traceback
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -97,7 +98,6 @@ def _run_upload_job(job_id: str, safe_name: str, tmp_path: Path, workspace: str)
             cleanup_source=True,
         )
     except Exception as exc:
-        # engine.index_document_from_path already logs, marks failed, and cleans tmp_path
         job = engine.get_job(job_id)
         if job and job.get("status") != "failed":
             engine.update_job(
@@ -180,12 +180,41 @@ class QuestionRequest(BaseModel):
     response_style: str = Field(default="executive")
 
 
+class ChatHistoryMessage(BaseModel):
+    role: str = Field(..., min_length=1, max_length=20)
+    content: str = Field(..., max_length=1000)
+
+
+class ProofBotChatRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=1000)
+    workspace: str = Field(default="product")
+    doc_id: int = Field(..., ge=1)
+    history: List[ChatHistoryMessage] = Field(default_factory=list, max_length=12)
+    threshold: Optional[float] = Field(default=None, ge=0.05, le=0.95)
+
+
+class ProofBotExplainRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=1000)
+    workspace: str = Field(default="product")
+    doc_id: int = Field(..., ge=1)
+
+
+def get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").strip()
+    if forwarded:
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first[:64]
+    return (request.client.host if request.client else "unknown")[:64]
+
+
 def run_agent_pipeline(
     question: str,
     workspace: str,
     threshold: float,
     response_style: str = "executive",
     log_result: bool = True,
+    client_ip: Optional[str] = None,
 ) -> Dict[str, Any]:
     ws = engine.normalize_workspace(workspace)
     style = response_style if response_style in {"executive", "citation"} else "executive"
@@ -317,7 +346,7 @@ def run_agent_pipeline(
 
     # Gate 4: Grounded Synthesis
     t0 = time.perf_counter()
-    llm_answer = engine.call_optional_llm(question, top_chunks)
+    llm_answer = engine.call_optional_llm(question, top_chunks, client_ip=client_ip)
     if llm_answer == "NO_EVIDENCE":
         trace.append(
             {
@@ -456,7 +485,7 @@ def health(workspace: str = Query(default="product")):
 
 
 @app.post("/api/ask")
-def api_ask(body: QuestionRequest):
+def api_ask(body: QuestionRequest, request: Request):
     try:
         return run_agent_pipeline(
             question=body.question.strip(),
@@ -464,14 +493,409 @@ def api_ask(body: QuestionRequest):
             threshold=body.threshold,
             response_style=body.response_style,
             log_result=True,
+            client_ip=get_client_ip(request),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/ask")
-def ask_alias(body: QuestionRequest):
-    return api_ask(body)
+def ask_alias(body: QuestionRequest, request: Request):
+    return api_ask(body, request)
+
+
+@app.get("/api/proofbot/status")
+def proofbot_status(request: Request, workspace: str = Query(default="product")):
+    try:
+        ws = engine.normalize_workspace(workspace)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    client_ip = get_client_ip(request)
+    quota = engine.get_llm_quota_status(client_ip)
+    return {
+        "workspace": ws,
+        "threshold": engine.WORKSPACE_META[ws]["default_threshold"],
+        **quota,
+    }
+
+
+@app.post("/api/proofbot/chat")
+def proofbot_chat(body: ProofBotChatRequest, request: Request):
+    try:
+        ws = engine.normalize_workspace(body.workspace)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    client_ip = get_client_ip(request)
+    raw_question = body.question.strip()
+    start_total = time.perf_counter()
+    timestamp = engine.utc_now_iso()
+    trace: List[Dict[str, Any]] = []
+
+    doc = engine.get_document_in_workspace(body.doc_id, ws)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Selected document was not found in this workspace.")
+
+    # Gate 1: Input Guardrail
+    t0 = time.perf_counter()
+    is_safe, block_reason = engine.check_input_safety(raw_question)
+    trace.append(
+        {
+            "step": "InputGuardrail",
+            "decision": "PASS" if is_safe else "BLOCK",
+            "detail": "Passed safety checks." if is_safe else (block_reason or "Blocked."),
+            "ms": round((time.perf_counter() - t0) * 1000, 2),
+        }
+    )
+    if not is_safe:
+        result = {
+            "workspace": ws,
+            "timestamp": timestamp,
+            "question": raw_question,
+            "doc_id": doc["id"],
+            "filename": doc["filename"],
+            "status": "BLOCKED",
+            "answer": f"I cannot answer that request. {block_reason or 'It was blocked by safety rules.'}",
+            "rewritten_question": None,
+            "proof": None,
+            "pages": [],
+            "confidence": None,
+            "citations": [],
+            "redacted": False,
+            "rail_note": f"ProofBot blocked input ({doc['filename']}): {block_reason or 'safety rule'}.",
+            "latency_ms": round((time.perf_counter() - start_total) * 1000, 2),
+            "trace": trace,
+            "quota": engine.get_llm_quota_status(client_ip),
+        }
+        result["log_id"] = engine.save_audit_log(result)
+        return result
+
+    if not engine.OPENAI_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="ProofBot needs OPENAI_API_KEY set on the server. Add OPENAI_API_KEY in your server Environment settings, then try again.",
+        )
+
+    clean_history = [
+        {"role": m.role.strip().lower(), "content": m.content.strip()[:500]}
+        for m in body.history[-6:]
+        if m.role.strip().lower() in {"user", "assistant"} and m.content.strip()
+    ]
+
+    # Rewrite follow-up questions into full standalone questions before search
+    search_query = raw_question
+    rewritten_question: Optional[str] = None
+    if clean_history:
+        t0 = time.perf_counter()
+        quota_now = engine.get_llm_quota_status(client_ip)
+        if quota_now["ip_remaining"] >= 2 and quota_now["global_remaining"] >= 2:
+            allowed_rw, _, _ = engine.reserve_llm_quota(client_ip, calls=1)
+            if allowed_rw:
+                candidate = engine.call_proofbot_rewrite(raw_question, clean_history)
+                if candidate:
+                    rw_safe, rw_reason = engine.check_input_safety(candidate)
+                    if not rw_safe:
+                        trace.append(
+                            {
+                                "step": "FollowUpRewriter",
+                                "decision": "BLOCK",
+                                "detail": rw_reason or "Rewritten question blocked by safety rules.",
+                                "ms": round((time.perf_counter() - t0) * 1000, 2),
+                            }
+                        )
+                        result = {
+                            "workspace": ws,
+                            "timestamp": timestamp,
+                            "question": raw_question,
+                            "doc_id": doc["id"],
+                            "filename": doc["filename"],
+                            "status": "BLOCKED",
+                            "answer": f"I cannot answer that request. {rw_reason or 'It was blocked by safety rules.'}",
+                            "rewritten_question": None,
+                            "proof": None,
+                            "pages": [],
+                            "confidence": None,
+                            "citations": [],
+                            "redacted": False,
+                            "rail_note": f"ProofBot blocked rewritten follow-up ({doc['filename']}).",
+                            "latency_ms": round((time.perf_counter() - start_total) * 1000, 2),
+                            "trace": trace,
+                            "quota": engine.get_llm_quota_status(client_ip),
+                        }
+                        result["log_id"] = engine.save_audit_log(result)
+                        return result
+                    search_query = candidate
+                    if candidate.lower() != raw_question.lower():
+                        rewritten_question = candidate
+                    trace.append(
+                        {
+                            "step": "FollowUpRewriter",
+                            "decision": "REWRITTEN" if rewritten_question else "UNCHANGED",
+                            "detail": f"Search question: {search_query}",
+                            "ms": round((time.perf_counter() - t0) * 1000, 2),
+                        }
+                    )
+                else:
+                    trace.append(
+                        {
+                            "step": "FollowUpRewriter",
+                            "decision": "FALLBACK",
+                            "detail": "Used the original question.",
+                            "ms": round((time.perf_counter() - t0) * 1000, 2),
+                        }
+                    )
+        else:
+            trace.append(
+                {
+                    "step": "FollowUpRewriter",
+                    "decision": "SKIPPED",
+                    "detail": "Saved remaining daily AI quota for the answer.",
+                    "ms": round((time.perf_counter() - t0) * 1000, 2),
+                }
+            )
+
+    # Gate 2: Single-document retrieval
+    t0 = time.perf_counter()
+    top_chunks = engine.search_chunks(search_query, workspace=ws, top_k=4, doc_id=doc["id"])
+    best_score = top_chunks[0]["score"] if top_chunks else 0.0
+    best_cosine = top_chunks[0]["cosine"] if top_chunks else 0.0
+    trace.append(
+        {
+            "step": "DocumentRetriever",
+            "decision": f"FOUND ({len(top_chunks)})" if top_chunks else "EMPTY",
+            "detail": (
+                f"Searched only {doc['filename']} · Top: Page {top_chunks[0]['page']} #c{top_chunks[0]['chunk_index']} "
+                f"(score={best_score}, cos={best_cosine})"
+                if top_chunks
+                else f"No matching text found in {doc['filename']}."
+            ),
+            "ms": round((time.perf_counter() - t0) * 1000, 2),
+        }
+    )
+
+    # Gate 3: Evidence Gate
+    threshold = body.threshold if body.threshold is not None else engine.WORKSPACE_META[ws]["default_threshold"]
+    t0 = time.perf_counter()
+    has_proof = bool(top_chunks and best_score >= threshold and best_cosine >= engine.MIN_COSINE_SIMILARITY)
+    trace.append(
+        {
+            "step": "EvidenceGate",
+            "decision": "PASS" if has_proof else "REFUSE",
+            "detail": (
+                f"Best score {best_score} met threshold {threshold:.2f}."
+                if has_proof
+                else f"Best score {best_score} (cos={best_cosine}) fell below threshold {threshold:.2f}."
+            ),
+            "ms": round((time.perf_counter() - t0) * 1000, 2),
+        }
+    )
+    if not has_proof:
+        result = {
+            "workspace": ws,
+            "timestamp": timestamp,
+            "question": raw_question,
+            "doc_id": doc["id"],
+            "filename": doc["filename"],
+            "status": "REFUSED",
+            "answer": (
+                f"I could not find this in {doc['filename']}. "
+                "Please ask a question about what is written in this document."
+            ),
+            "rewritten_question": rewritten_question,
+            "proof": None,
+            "pages": [],
+            "confidence": best_score if top_chunks else 0.0,
+            "citations": [],
+            "redacted": False,
+            "rail_note": f"ProofBot refused — no clear proof in {doc['filename']}.",
+            "latency_ms": round((time.perf_counter() - start_total) * 1000, 2),
+            "trace": trace,
+            "quota": engine.get_llm_quota_status(client_ip),
+        }
+        result["log_id"] = engine.save_audit_log(result)
+        return result
+
+    # Reserve quota for the answer call
+    allowed, limit_msg, _ = engine.reserve_llm_quota(client_ip, calls=1)
+    if not allowed:
+        raise HTTPException(status_code=429, detail=limit_msg)
+
+    # Gate 4: LLM answer strictly from selected document
+    t0 = time.perf_counter()
+    raw_answer = engine.call_proofbot_answer(search_query, top_chunks)
+    if raw_answer is None:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not reach the AI service right now. Please check OPENAI_API_KEY, OPENAI_BASE_URL, and OPENAI_MODEL, then try again.",
+        )
+
+    compact_answer = re.sub(r"[^A-Z_]", "", raw_answer.strip().upper())
+    if compact_answer in {"NOT_IN_DOCUMENT", "NO_EVIDENCE"}:
+        trace.append(
+            {
+                "step": "ProofBotLLM",
+                "decision": "NOT_IN_DOCUMENT",
+                "detail": "Selected document does not contain the answer.",
+                "ms": round((time.perf_counter() - t0) * 1000, 2),
+            }
+        )
+        result = {
+            "workspace": ws,
+            "timestamp": timestamp,
+            "question": raw_question,
+            "doc_id": doc["id"],
+            "filename": doc["filename"],
+            "status": "REFUSED",
+            "answer": (
+                f"I could not find this in {doc['filename']}. "
+                "Please ask a question about what is written in this document."
+            ),
+            "rewritten_question": rewritten_question,
+            "proof": None,
+            "pages": [],
+            "confidence": best_score,
+            "citations": [],
+            "redacted": False,
+            "rail_note": f"ProofBot refused — answer not written in {doc['filename']}.",
+            "latency_ms": round((time.perf_counter() - start_total) * 1000, 2),
+            "trace": trace,
+            "quota": engine.get_llm_quota_status(client_ip),
+        }
+        result["log_id"] = engine.save_audit_log(result)
+        return result
+
+    trace.append(
+        {
+            "step": "ProofBotLLM",
+            "decision": "OK",
+            "detail": f"Answered using {len(top_chunks)} excerpt(s) from {doc['filename']}.",
+            "ms": round((time.perf_counter() - t0) * 1000, 2),
+        }
+    )
+
+    # Gate 5: Output check
+    t0 = time.perf_counter()
+    final_answer, redacted = engine.check_output_safety(raw_answer)
+    pages = sorted({int(c["page"]) for c in top_chunks})
+    if pages and not re.search(r"\bpages?\s*\d+", final_answer, flags=re.IGNORECASE):
+        page_list = ", ".join(f"Page {p}" for p in pages)
+        final_answer = f"{final_answer}\n\n(Found on: {page_list})"
+    trace.append(
+        {
+            "step": "OutputVerifier",
+            "decision": "REDACTED" if redacted else "PASS",
+            "detail": "Masked sensitive pattern in answer." if redacted else "Answer passed output check.",
+            "ms": round((time.perf_counter() - t0) * 1000, 2),
+        }
+    )
+
+    top_cit = top_chunks[0]
+    proof_label = f"{top_cit['filename']} (Page {top_cit['page']}, Chunk #{top_cit['chunk_index']})"
+    result = {
+        "workspace": ws,
+        "timestamp": timestamp,
+        "question": raw_question,
+        "doc_id": doc["id"],
+        "filename": doc["filename"],
+        "status": "VERIFIED",
+        "answer": final_answer,
+        "rewritten_question": rewritten_question,
+        "proof": proof_label,
+        "pages": pages,
+        "confidence": best_score,
+        "citations": top_chunks,
+        "redacted": redacted,
+        "rail_note": f"ProofBot answer from {doc['filename']} (Pages: {', '.join(str(p) for p in pages)}).",
+        "latency_ms": round((time.perf_counter() - start_total) * 1000, 2),
+        "trace": trace,
+        "quota": engine.get_llm_quota_status(client_ip),
+    }
+    result["log_id"] = engine.save_audit_log(result)
+    return result
+
+
+@app.post("/api/proofbot/explain")
+def proofbot_explain(body: ProofBotExplainRequest, request: Request):
+    try:
+        ws = engine.normalize_workspace(body.workspace)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    client_ip = get_client_ip(request)
+    snippet = body.text.strip()
+    if not snippet:
+        raise HTTPException(status_code=400, detail="Please paste a word or line from the selected document.")
+
+    start_total = time.perf_counter()
+    doc = engine.get_document_in_workspace(body.doc_id, ws)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Selected document was not found in this workspace.")
+
+    # Input guardrail
+    is_safe, block_reason = engine.check_input_safety(snippet)
+    if not is_safe:
+        return {
+            "workspace": ws,
+            "doc_id": doc["id"],
+            "filename": doc["filename"],
+            "status": "BLOCKED",
+            "label": "Blocked",
+            "original_line": None,
+            "page": None,
+            "pages": [],
+            "explanation": f"I cannot explain that text. {block_reason or 'It was blocked by safety rules.'}",
+            "redacted": False,
+            "nearby_chunk_count": 0,
+            "latency_ms": round((time.perf_counter() - start_total) * 1000, 2),
+            "quota": engine.get_llm_quota_status(client_ip),
+        }
+
+    if not engine.OPENAI_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Explain mode needs OPENAI_API_KEY set on the server. Add OPENAI_API_KEY in your server Environment settings, then try again.",
+        )
+
+    match = engine.find_text_in_document(doc["id"], ws, snippet, neighbor_radius=1)
+    if not match:
+        raise HTTPException(
+            status_code=404,
+            detail=f"That text was not found in '{doc['filename']}'. Please copy and paste a word or line directly from this document.",
+        )
+
+    allowed, limit_msg, _ = engine.reserve_llm_quota(client_ip, calls=1)
+    if not allowed:
+        raise HTTPException(status_code=429, detail=limit_msg)
+
+    raw_explanation = engine.call_proofbot_explain(
+        selected_text=snippet,
+        matched_line=match["matched_line"],
+        page=match["page"],
+        nearby_chunks=match["nearby_chunks"],
+    )
+    if raw_explanation is None:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not reach the AI service right now. Please check OPENAI_API_KEY, OPENAI_BASE_URL, and OPENAI_MODEL, then try again.",
+        )
+
+    final_explanation, redacted = engine.check_output_safety(raw_explanation)
+    return {
+        "workspace": ws,
+        "doc_id": doc["id"],
+        "filename": doc["filename"],
+        "status": "EXPLAINED",
+        "label": "AI explanation",
+        "original_line": match["matched_line"],
+        "page": match["page"],
+        "pages": match["pages"],
+        "chunk_index": match["chunk_index"],
+        "explanation": final_explanation,
+        "redacted": redacted,
+        "nearby_chunk_count": len(match["nearby_chunks"]),
+        "latency_ms": round((time.perf_counter() - start_total) * 1000, 2),
+        "quota": engine.get_llm_quota_status(client_ip),
+    }
 
 
 @app.get("/api/documents")
@@ -683,12 +1107,13 @@ def stats_endpoint(workspace: str = Query(default="product")):
 
 
 @app.post("/api/eval")
-def run_eval_suite(workspace: str = Query(default="product")):
+def run_eval_suite(request: Request, workspace: str = Query(default="product")):
     try:
         ws = engine.normalize_workspace(workspace)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    client_ip = get_client_ip(request)
     grounding_cases = engine.build_dynamic_eval_cases(ws)
     cases = grounding_cases + SECURITY_EVAL_CASES
     threshold = engine.WORKSPACE_META[ws]["default_threshold"]
@@ -703,6 +1128,7 @@ def run_eval_suite(workspace: str = Query(default="product")):
             threshold=threshold,
             response_style="executive",
             log_result=False,
+            client_ip=client_ip,
         )
         ok = res["status"] == case["expected"]
         if ok:

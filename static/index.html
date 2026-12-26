@@ -159,6 +159,12 @@
       background: var(--gold-soft); color: #8f6b24; border: 1px solid rgba(196, 155, 78, 0.35); white-space: nowrap;
     }
     html[data-theme="dark"] .mode-badge { color: #f4d89a; }
+    .status-pill {
+      padding: 6px 12px; border-radius: 999px; font-size: 11.5px; font-weight: 600; white-space: nowrap;
+      border: 1px solid var(--border-strong); background: var(--surface-subtle); color: var(--text-secondary);
+    }
+    .status-pill.ready { background: var(--verified-bg); color: var(--verified); border-color: var(--verified-border); }
+    .status-pill.warn { background: var(--refused-bg); color: var(--refused); border-color: var(--refused-border); }
     .main { padding: 28px 32px 48px; max-width: 1240px; width: 100%; margin: 0 auto; }
     .view { display: none; animation: fadeIn 0.2s ease; }
     .view.active { display: block; }
@@ -229,11 +235,12 @@
     .legend-row { display: flex; align-items: center; justify-content: space-between; font-size: 13px; }
     .legend-dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 8px; }
     .ask-row { display: flex; gap: 10px; margin-bottom: 14px; }
-    .input {
+    .input, textarea.input {
       flex: 1; background: var(--surface-subtle); border: 1px solid var(--border-strong); color: var(--text);
       padding: 13px 16px; border-radius: 10px; font-size: 14.5px; font-family: inherit; outline: none; transition: all 0.15s ease;
     }
-    .input:focus { border-color: var(--brand-accent); background: var(--surface); box-shadow: 0 0 0 3px var(--brand-soft); }
+    textarea.input { width: 100%; resize: vertical; line-height: 1.5; }
+    .input:focus, textarea.input:focus { border-color: var(--brand-accent); background: var(--surface); box-shadow: 0 0 0 3px var(--brand-soft); }
     .chips { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
     .chip {
       background: var(--surface-subtle); border: 1px solid var(--border); color: var(--text-secondary);
@@ -254,16 +261,16 @@
     input[type="range"] { width: 150px; accent-color: var(--brand); }
     select {
       background: var(--surface-subtle); color: var(--text); border: 1px solid var(--border-strong);
-      padding: 6px 10px; border-radius: 8px; font-size: 12.5px; font-family: inherit;
+      padding: 7px 11px; border-radius: 8px; font-size: 12.5px; font-family: inherit;
     }
     .badge {
       display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px;
       font-size: 11px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; white-space: nowrap;
     }
-    .badge.VERIFIED, .badge.PASS, .badge.completed { background: var(--verified-bg); color: var(--verified); border: 1px solid var(--verified-border); }
+    .badge.VERIFIED, .badge.PASS, .badge.completed, .badge.EXPLAINED { background: var(--verified-bg); color: var(--verified); border: 1px solid var(--verified-border); }
     .badge.BLOCKED, .badge.BLOCK, .badge.FAIL, .badge.failed { background: var(--blocked-bg); color: var(--blocked); border: 1px solid var(--blocked-border); }
     .badge.REFUSED, .badge.REFUSE, .badge.queued { background: var(--refused-bg); color: var(--refused); border: 1px solid var(--refused-border); }
-    .badge.processing { background: var(--brand-soft); color: var(--brand-accent); border: 1px solid var(--border-strong); }
+    .badge.processing, .badge.REDACTED { background: var(--brand-soft); color: var(--brand-accent); border: 1px solid var(--border-strong); }
     .result-grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 20px; }
     .answer-body { font-size: 15.5px; line-height: 1.65; color: var(--text); margin: 14px 0; }
     .confidence-meter { width: 100%; height: 7px; border-radius: 999px; background: var(--border); overflow: hidden; margin-top: 6px; }
@@ -302,6 +309,15 @@
       margin-bottom: 18px; padding: 12px 16px; border-radius: 10px; font-size: 13px; line-height: 1.5;
       background: var(--brand-soft); border: 1px solid var(--border-strong); color: var(--text-secondary);
     }
+    .warn-banner {
+      margin-bottom: 18px; padding: 12px 16px; border-radius: 10px; font-size: 13px; line-height: 1.5;
+      background: var(--refused-bg); border: 1px solid var(--refused-border); color: var(--refused);
+    }
+    .err-banner {
+      margin-top: 12px; padding: 11px 14px; border-radius: 9px; font-size: 13px; line-height: 1.45;
+      background: var(--blocked-bg); border: 1px solid var(--blocked-border); color: var(--blocked); display: none;
+    }
+    .err-banner.show { display: block; }
     .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
     th, td { padding: 12px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
@@ -323,9 +339,61 @@
       max-width: 780px; width: 100%; max-height: 82vh; display: flex; flex-direction: column;
       box-shadow: var(--shadow-lg); overflow: hidden;
     }
-    .modal-head { padding: 18px 22px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .modal-head { padding: 18px 22px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
     .modal-head h3 { margin: 0; font-size: 16px; word-break: break-word; }
+    .modal-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .modal-body { padding: 18px 22px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+
+    /* ProofBot styles */
+    .pb-status-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pb-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+    .pb-doc-group { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 240px; flex-wrap: wrap; }
+    .pb-doc-group select { flex: 1; min-width: 200px; max-width: 440px; padding: 9px 12px; font-size: 13.5px; }
+    .pb-chat-shell { display: flex; flex-direction: column; gap: 14px; }
+    .pb-messages {
+      min-height: 300px; max-height: 500px; overflow-y: auto; padding: 16px;
+      background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 12px;
+      display: flex; flex-direction: column; gap: 14px;
+    }
+    .pb-msg { display: flex; flex-direction: column; gap: 6px; max-width: 88%; }
+    .pb-msg.user { align-self: flex-end; align-items: flex-end; }
+    .pb-msg.assistant { align-self: flex-start; width: 100%; max-width: 92%; }
+    .pb-bubble {
+      padding: 12px 15px; border-radius: 13px; font-size: 14px; line-height: 1.6;
+      white-space: pre-wrap; word-break: break-word; border: 1px solid var(--border);
+    }
+    .pb-msg.user .pb-bubble {
+      background: var(--navy); color: #f8fafc; border-color: var(--navy);
+      border-bottom-right-radius: 4px;
+    }
+    html[data-theme="dark"] .pb-msg.user .pb-bubble { background: var(--brand); border-color: var(--brand); color: #ffffff; }
+    .pb-msg.assistant .pb-bubble {
+      background: var(--surface); color: var(--text); border-bottom-left-radius: 4px;
+      box-shadow: var(--shadow-sm);
+    }
+    .pb-msg-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11.5px; color: var(--text-muted); }
+    .pb-rewrite {
+      font-size: 12px; color: var(--text-secondary); background: var(--brand-soft);
+      border: 1px solid var(--border-strong); padding: 6px 10px; border-radius: 8px;
+      margin-bottom: 8px;
+    }
+    .pb-pages { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .pb-page-chip {
+      font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px;
+      background: var(--gold-soft); color: #8f6b24; border: 1px solid rgba(196, 155, 78, 0.35);
+    }
+    html[data-theme="dark"] .pb-page-chip { color: #f4d89a; }
+    .pb-details { margin-top: 8px; font-size: 12px; color: var(--text-secondary); }
+    .pb-details summary { cursor: pointer; font-weight: 600; color: var(--brand-accent); user-select: none; }
+    .pb-composer { display: flex; flex-direction: column; gap: 8px; }
+    .pb-composer-row { display: flex; gap: 10px; align-items: flex-end; }
+    .pb-composer-footer { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--text-muted); }
+    .pb-quote-box {
+      background: var(--surface-subtle); border: 1px solid var(--border); border-left: 3.5px solid var(--gold);
+      border-radius: 9px; padding: 12px 14px; margin: 12px 0; font-size: 13.5px;
+      color: var(--text-secondary); line-height: 1.55; white-space: pre-wrap; word-break: break-word;
+    }
+
     @media (max-width: 1024px) { .grid-2, .result-grid, .grid-3 { grid-template-columns: 1fr; } }
     @media (max-width: 820px) {
       body { flex-direction: column; }
@@ -333,7 +401,8 @@
       .nav-label, .sidebar-card { display: none; }
       .nav { flex-direction: row; flex-wrap: wrap; }
       .topbar, .main { padding: 16px; }
-      .ask-row { flex-direction: column; }
+      .ask-row, .pb-composer-row { flex-direction: column; align-items: stretch; }
+      .pb-msg, .pb-msg.assistant { max-width: 100%; }
     }
   </style>
 </head>
@@ -362,6 +431,10 @@
         <button data-view="console">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
           Verification Console
+        </button>
+        <button data-view="proofbot">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="10" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/><line x1="8" y1="16" x2="8.01" y2="16"/><line x1="16" y1="16" x2="16.01" y2="16"/></svg>
+          ProofBot
         </button>
         <button data-view="docs">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
@@ -412,6 +485,7 @@
           <p id="hero-tagline">Zero built-in demo text. Upload real policies, release notes, specs, CSVs, or JSON files—every answer requires verifiable citations from your files.</p>
           <div class="hero-actions">
             <button class="btn btn-gold" onclick="goView('console')">Open Verification Console</button>
+            <button class="btn btn-hero-ghost" onclick="goView('proofbot')">Open ProofBot</button>
             <button class="btn btn-hero-ghost" onclick="goView('docs')">Upload Real Files</button>
             <button class="btn btn-hero-ghost" onclick="goView('eval'); runEval();">Run Live Audit</button>
           </div>
@@ -503,6 +577,86 @@
 
         <div id="result-area">
           <div class="card empty">Upload real files in <strong>Knowledge Base</strong> (or click a quick test above) to inspect citations, confidence scoring, and the live 5-gate pipeline trace.</div>
+        </div>
+      </section>
+
+      <section id="view-proofbot" class="view">
+        <div class="page-header">
+          <div>
+            <h1>ProofBot</h1>
+            <p>Single-document Q&amp;A chat with follow-up rewriting and plain-English line explanations for <strong id="pb-ws-name">Product Co.</strong></p>
+          </div>
+          <div class="pb-status-row">
+            <span class="status-pill" id="pb-llm-badge">Checking AI...</span>
+            <span class="mode-badge mono" id="pb-quota-badge">Daily AI: —</span>
+          </div>
+        </div>
+
+        <div id="pb-config-warning" class="warn-banner" style="display:none;">
+          <strong>OPENAI_API_KEY is not set on the server.</strong> Add <span class="mono">OPENAI_API_KEY</span> (and optionally <span class="mono">OPENAI_BASE_URL</span> / <span class="mono">OPENAI_MODEL</span>) in your server Environment settings to enable ProofBot chat and Explain mode. Input safety checks still run normally.
+        </div>
+
+        <div class="card">
+          <div class="pb-toolbar">
+            <div class="pb-doc-group">
+              <label for="pb-doc-select" style="font-size:13px; font-weight:600; color:var(--text-secondary);">Document:</label>
+              <select id="pb-doc-select" onchange="onProofBotDocChange(this.value)">
+                <option value="">Loading documents...</option>
+              </select>
+              <button class="btn btn-outline btn-sm" type="button" onclick="loadProofBotView(true)">Refresh</button>
+            </div>
+            <div class="segmented" role="tablist" aria-label="ProofBot mode">
+              <button id="pb-mode-chat" class="active" type="button" onclick="setProofBotMode('chat')">Ask Document</button>
+              <button id="pb-mode-explain" type="button" onclick="setProofBotMode('explain')">Explain Text</button>
+            </div>
+          </div>
+
+          <div class="controls-bar" id="pb-chat-controls">
+            <div class="controls-group">
+              <label for="pb-threshold-slider">Evidence Gate: <strong class="mono" id="pb-threshold-val">0.30</strong></label>
+              <input id="pb-threshold-slider" type="range" min="0.10" max="0.70" step="0.02" value="0.30" oninput="onProofBotThresholdSlide(this.value)" />
+              <span style="font-size:11.5px;">(Follow-up questions rewrite automatically)</span>
+            </div>
+            <div class="controls-group">
+              <button class="btn btn-outline btn-sm" type="button" onclick="clearProofBotChat()">Clear Chat</button>
+            </div>
+          </div>
+
+          <div id="pb-error" class="err-banner" role="alert"></div>
+        </div>
+
+        <div id="pb-chat-panel" class="card">
+          <div class="pb-chat-shell">
+            <div id="pb-messages" class="pb-messages">
+              <div class="empty">Select a real document above and ask a question written inside it. ProofBot cites exact page numbers and refuses unsupported answers.</div>
+            </div>
+            <div class="pb-composer">
+              <div class="pb-composer-row">
+                <textarea id="pb-chat-input" class="input" rows="2" maxlength="1000" placeholder="Ask a question about the selected document (Enter to send, Shift+Enter for new line)..."></textarea>
+                <button class="btn" id="pb-send-btn" type="button" onclick="sendProofBotChat()">Send</button>
+              </div>
+              <div class="pb-composer-footer">
+                <span>Answers strictly from the selected document · Follow-ups use up to 6 prior turns</span>
+                <span class="mono" id="pb-chat-count">0/1000</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="pb-explain-panel" class="card" style="display:none;">
+          <div class="card-header">
+            <h3>Explain a Word or Line</h3>
+            <button class="btn btn-outline btn-sm" type="button" onclick="clearProofBotExplain()">Clear</button>
+          </div>
+          <p style="margin:0 0 12px; font-size:13.5px; color:var(--text-muted); line-height:1.5;">
+            Copy and paste a word, clause, or line directly from the selected document—or click <strong>Inspect</strong> in <strong>Knowledge Base</strong>, highlight text, and press <strong>Explain Selection in ProofBot</strong>.
+          </p>
+          <textarea id="pb-explain-input" class="input" rows="4" maxlength="1000" placeholder="Paste a word or line from the selected document here..."></textarea>
+          <div class="pb-composer-footer" style="margin-top:10px;">
+            <span class="mono" id="pb-explain-count">0/1000</span>
+            <button class="btn btn-gold" id="pb-explain-btn" type="button" onclick="sendProofBotExplain()">Explain in Simple English</button>
+          </div>
+          <div id="pb-explain-result" style="margin-top:18px;"></div>
         </div>
       </section>
 
@@ -631,7 +785,11 @@
     <div class="modal">
       <div class="modal-head">
         <h3 id="modal-title">Document Chunks</h3>
-        <button class="btn btn-outline btn-sm" onclick="closeModal()">Close</button>
+        <div class="modal-head-actions">
+          <button class="btn btn-gold btn-sm" type="button" onclick="explainSelectionFromModal()">Explain Selection in ProofBot</button>
+          <button class="btn btn-outline btn-sm" type="button" onclick="askFromModal()">Chat in ProofBot</button>
+          <button class="btn btn-outline btn-sm" type="button" onclick="closeModal()">Close</button>
+        </div>
       </div>
       <div class="modal-body" id="modal-body"></div>
     </div>
@@ -648,6 +806,16 @@
     let cachedLogs = [];
     let lastResult = null;
     let searchTimer = null;
+    let currentModalDocId = null;
+
+    // ProofBot state
+    let pbMode = "chat";
+    let pbDocsByWs = { product: [], service: [] };
+    let pbSelectedDocByWs = { product: null, service: null };
+    let pbThresholdByWs = { product: null, service: null };
+    let pbChatHistoryByKey = {};
+    let pbSendingChat = false;
+    let pbSendingExplain = false;
 
     let runtimeLimits = {
       max_upload_mb: 20,
@@ -739,6 +907,7 @@
       document.querySelectorAll(".nav button").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
       document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
       if (name === "overview") loadOverview();
+      if (name === "proofbot") loadProofBotView();
       if (name === "docs") {
         loadDocs();
         loadJobs();
@@ -752,6 +921,12 @@
       const f = parseFloat(val).toFixed(2);
       document.getElementById("threshold-val").textContent = f;
       document.getElementById("console-threshold-pill").textContent = `Threshold: ${f}`;
+    }
+
+    function onProofBotThresholdSlide(val) {
+      const f = parseFloat(val).toFixed(2);
+      pbThresholdByWs[currentWs] = parseFloat(f);
+      document.getElementById("pb-threshold-val").textContent = f;
     }
 
     function updateUploadLimitNote() {
@@ -832,9 +1007,11 @@
       document.getElementById("ws-product").classList.toggle("active", ws === "product");
       document.getElementById("ws-service").classList.toggle("active", ws === "service");
       showToast("", "");
+      setProofBotError("");
       document.getElementById("selected-file-label").textContent = "";
       fileInput.value = "";
       lastResult = null;
+      document.getElementById("pb-explain-result").innerHTML = "";
       const wsLabel = workspaces[ws] ? workspaces[ws].label : ws;
       document.getElementById("result-area").innerHTML = `<div class="card empty">Switched to <strong>${escapeHtml(wsLabel)}</strong>. Ask a question or upload real files to verify answers in this isolated workspace.</div>`;
       document.getElementById("eval-area").innerHTML = `<div class="card empty">Click <strong>Run Live Benchmark</strong> to validate the <strong>${escapeHtml(wsLabel)}</strong> workspace.</div>`;
@@ -842,6 +1019,7 @@
       applyWorkspaceUI();
       loadOverview();
       loadJobs();
+      if (document.getElementById("view-proofbot").classList.contains("active")) loadProofBotView();
       if (document.getElementById("view-docs").classList.contains("active")) loadDocs();
       if (document.getElementById("view-logs").classList.contains("active")) loadLogs();
     }
@@ -856,11 +1034,15 @@
       document.getElementById("hero-tagline").textContent = meta.tagline;
       document.getElementById("donut-ws-label").textContent = currentWs.toUpperCase();
       document.getElementById("docs-folder-path").textContent = meta.folder_path || `real_data/${currentWs}`;
-      ["console-ws-name", "docs-ws-name", "logs-ws-name", "eval-ws-name"].forEach((id) => {
-        document.getElementById(id).textContent = meta.label;
+      ["console-ws-name", "pb-ws-name", "docs-ws-name", "logs-ws-name", "eval-ws-name"].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = meta.label;
       });
       document.getElementById("threshold-slider").value = meta.default_threshold;
       onThresholdSlide(meta.default_threshold);
+      const pbThr = pbThresholdByWs[currentWs] ?? meta.default_threshold;
+      document.getElementById("pb-threshold-slider").value = pbThr;
+      onProofBotThresholdSlide(pbThr);
       document.getElementById("focus-list").innerHTML = meta.focus_areas
         .map((f) => `<li><span class="check-icon">✓</span><span>${escapeHtml(f)}</span></li>`)
         .join("");
@@ -1011,6 +1193,438 @@
         </div>`;
     }
 
+    // ---------------------------
+    // ProofBot UI Logic
+    // ---------------------------
+
+    function setProofBotError(message) {
+      const box = document.getElementById("pb-error");
+      if (!box) return;
+      if (!message) {
+        box.textContent = "";
+        box.classList.remove("show");
+        return;
+      }
+      box.textContent = message;
+      box.classList.add("show");
+    }
+
+    function applyProofBotQuota(quota) {
+      if (!quota) return;
+      const llmBadge = document.getElementById("pb-llm-badge");
+      const quotaBadge = document.getElementById("pb-quota-badge");
+      const warn = document.getElementById("pb-config-warning");
+
+      if (quota.llm_configured) {
+        llmBadge.textContent = `AI Ready · ${quota.model || "LLM"}`;
+        llmBadge.className = "status-pill ready";
+        warn.style.display = "none";
+      } else {
+        llmBadge.textContent = "API Key Missing";
+        llmBadge.className = "status-pill warn";
+        warn.style.display = "block";
+      }
+
+      quotaBadge.textContent = `Daily AI: ${quota.ip_remaining}/${quota.ip_limit} left · Global ${quota.global_remaining}/${quota.global_limit}`;
+    }
+
+    function setProofBotMode(mode) {
+      pbMode = mode === "explain" ? "explain" : "chat";
+      document.getElementById("pb-mode-chat").classList.toggle("active", pbMode === "chat");
+      document.getElementById("pb-mode-explain").classList.toggle("active", pbMode === "explain");
+      document.getElementById("pb-chat-panel").style.display = pbMode === "chat" ? "block" : "none";
+      document.getElementById("pb-chat-controls").style.display = pbMode === "chat" ? "flex" : "none";
+      document.getElementById("pb-explain-panel").style.display = pbMode === "explain" ? "block" : "none";
+      setProofBotError("");
+    }
+
+    function getProofBotChatKey(ws, docId) {
+      return `${ws}:${docId}`;
+    }
+
+    function getSelectedProofBotDoc() {
+      const docs = pbDocsByWs[currentWs] || [];
+      const docId = pbSelectedDocByWs[currentWs];
+      return docs.find((d) => d.id === docId) || null;
+    }
+
+    function populateProofBotDocSelect(docs) {
+      const select = document.getElementById("pb-doc-select");
+      if (!docs.length) {
+        select.innerHTML = `<option value="">No documents indexed in this workspace</option>`;
+        select.disabled = true;
+        pbSelectedDocByWs[currentWs] = null;
+        return;
+      }
+
+      select.disabled = false;
+      const currentId = pbSelectedDocByWs[currentWs];
+      const stillExists = docs.some((d) => d.id === currentId);
+      if (!stillExists) {
+        pbSelectedDocByWs[currentWs] = docs[0].id;
+      }
+
+      select.innerHTML = "";
+      docs.forEach((d) => {
+        const opt = document.createElement("option");
+        opt.value = String(d.id);
+        opt.textContent = `${d.filename} (${d.chunk_count} chunk${d.chunk_count === 1 ? "" : "s"})`;
+        opt.selected = d.id === pbSelectedDocByWs[currentWs];
+        select.appendChild(opt);
+      });
+    }
+
+    function onProofBotDocChange(rawVal) {
+      const id = rawVal ? parseInt(rawVal, 10) : null;
+      pbSelectedDocByWs[currentWs] = Number.isInteger(id) && id > 0 ? id : null;
+      setProofBotError("");
+      document.getElementById("pb-explain-result").innerHTML = "";
+      renderProofBotMessages();
+    }
+
+    async function loadProofBotStatus() {
+      const ws = currentWs;
+      try {
+        const data = await safeJsonFetch(`/api/proofbot/status?workspace=${encodeURIComponent(ws)}`);
+        if (ws !== currentWs) return;
+        applyProofBotQuota(data);
+        if (pbThresholdByWs[ws] === null && typeof data.threshold === "number") {
+          pbThresholdByWs[ws] = data.threshold;
+          document.getElementById("pb-threshold-slider").value = data.threshold;
+          onProofBotThresholdSlide(data.threshold);
+        }
+      } catch (err) {
+        if (ws !== currentWs) return;
+        const llmBadge = document.getElementById("pb-llm-badge");
+        llmBadge.textContent = "Status Unavailable";
+        llmBadge.className = "status-pill warn";
+      }
+    }
+
+    async function loadProofBotDocs() {
+      const ws = currentWs;
+      try {
+        const data = await safeJsonFetch(`/api/documents?workspace=${encodeURIComponent(ws)}`);
+        if (ws !== currentWs) return;
+        const docs = data.documents || [];
+        pbDocsByWs[ws] = docs;
+        populateProofBotDocSelect(docs);
+        renderProofBotMessages();
+      } catch (err) {
+        if (ws !== currentWs) return;
+        setProofBotError(`Could not load documents: ${err.message}`);
+      }
+    }
+
+    async function loadProofBotView(clearErr = false) {
+      if (clearErr) setProofBotError("");
+      await Promise.all([loadProofBotStatus(), loadProofBotDocs()]);
+    }
+
+    function renderProofBotMessages() {
+      const container = document.getElementById("pb-messages");
+      const doc = getSelectedProofBotDoc();
+      if (!doc) {
+        container.innerHTML = `<div class="empty">No real documents are indexed in this workspace yet. Upload files in <strong>Knowledge Base</strong> to chat with ProofBot.</div>`;
+        return;
+      }
+      const key = getProofBotChatKey(currentWs, doc.id);
+      const msgs = pbChatHistoryByKey[key] || [];
+      if (!msgs.length) {
+        container.innerHTML = `<div class="empty">Ready to chat with <strong>${escapeHtml(doc.filename)}</strong>. Ask a question about what is written inside this file—ProofBot will cite the exact page number(s).</div>`;
+        return;
+      }
+
+      container.innerHTML = msgs.map((m) => {
+        if (m.role === "user") {
+          return `
+            <div class="pb-msg user">
+              <div class="pb-bubble">${escapeHtml(m.content)}</div>
+              <div class="pb-msg-meta"><span>You</span>${m.time ? `<span>· ${escapeHtml(m.time)}</span>` : ""}</div>
+            </div>`;
+        }
+
+        const confPct = m.confidence !== null && m.confidence !== undefined ? `${(m.confidence * 100).toFixed(1)}%` : null;
+        const rewriteHtml = m.rewritten_question
+          ? `<div class="pb-rewrite"><strong>Follow-up understood as:</strong> ${escapeHtml(m.rewritten_question)}</div>`
+          : "";
+        const pagesHtml = (m.pages && m.pages.length)
+          ? `<div class="pb-pages">${m.pages.map((p) => `<span class="pb-page-chip">Page ${escapeHtml(p)}</span>`).join("")}</div>`
+          : "";
+        const redactedHtml = m.redacted ? `<span class="badge REDACTED">REDACTED</span>` : "";
+
+        let detailsHtml = "";
+        if ((m.citations && m.citations.length) || (m.trace && m.trace.length)) {
+          const citParts = (m.citations || []).map((c) => `
+            <div class="citation-card" style="margin-top:8px;">
+              <div class="citation-head">
+                <span class="mono">Page ${escapeHtml(c.page)} · Chunk #${escapeHtml(c.chunk_index)}</span>
+                <span class="mono">Match ${(c.score * 100).toFixed(1)}%</span>
+              </div>
+              <div class="citation-text">${highlightText(c.content, c.matched_terms)}</div>
+            </div>`).join("");
+          const traceParts = (m.trace || []).map((t) => `
+            <li style="margin-bottom:3px;"><strong>${escapeHtml(t.step)}</strong> <span class="mono">[${escapeHtml(t.decision)}, ${t.ms} ms]</span> — ${escapeHtml(t.detail)}</li>`).join("");
+          detailsHtml = `
+            <details class="pb-details">
+              <summary>View proof &amp; pipeline trace</summary>
+              ${citParts}
+              ${traceParts ? `<ul style="margin:10px 0 0 18px; padding:0; line-height:1.55;">${traceParts}</ul>` : ""}
+            </details>`;
+        }
+
+        return `
+          <div class="pb-msg assistant">
+            <div class="pb-bubble">
+              <div class="pb-msg-meta" style="margin-bottom:8px;">
+                <span class="badge ${escapeHtml(m.status || "VERIFIED")}">${escapeHtml(m.status || "ANSWER")}</span>
+                ${redactedHtml}
+                ${m.log_id ? `<span class="mono">Log #${escapeHtml(m.log_id)}</span>` : ""}
+                ${confPct ? `<span class="mono">Conf ${confPct}</span>` : ""}
+                ${m.latency_ms !== undefined ? `<span class="mono">${m.latency_ms} ms</span>` : ""}
+              </div>
+              ${rewriteHtml}
+              <div>${escapeHtml(m.content)}</div>
+              ${pagesHtml}
+              ${detailsHtml}
+            </div>
+          </div>`;
+      }).join("");
+
+      container.scrollTop = container.scrollHeight;
+    }
+
+    function clearProofBotChat() {
+      const doc = getSelectedProofBotDoc();
+      if (!doc) return;
+      delete pbChatHistoryByKey[getProofBotChatKey(currentWs, doc.id)];
+      setProofBotError("");
+      renderProofBotMessages();
+    }
+
+    function clearProofBotExplain() {
+      document.getElementById("pb-explain-input").value = "";
+      document.getElementById("pb-explain-count").textContent = "0/1000";
+      document.getElementById("pb-explain-result").innerHTML = "";
+      setProofBotError("");
+    }
+
+    async function sendProofBotChat() {
+      if (pbSendingChat) return;
+      const doc = getSelectedProofBotDoc();
+      if (!doc) {
+        setProofBotError("Upload and select a document first.");
+        return;
+      }
+      const input = document.getElementById("pb-chat-input");
+      const question = input.value.trim();
+      if (!question) {
+        setProofBotError("Enter a question about the selected document.");
+        return;
+      }
+
+      const ws = currentWs;
+      const docId = doc.id;
+      const key = getProofBotChatKey(ws, docId);
+      const existing = pbChatHistoryByKey[key] || (pbChatHistoryByKey[key] = []);
+      const historyPayload = existing
+        .filter((m) => m.status !== "BLOCKED" && (m.role === "user" || m.role === "assistant"))
+        .slice(-12)
+        .map((m) => ({ role: m.role, content: String(m.content || "").slice(0, 1000) }));
+
+      const threshold = parseFloat(document.getElementById("pb-threshold-slider").value);
+      const nowLabel = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+      setProofBotError("");
+      pbSendingChat = true;
+      const btn = document.getElementById("pb-send-btn");
+      btn.disabled = true;
+      btn.textContent = "Thinking...";
+
+      const userTurn = { role: "user", content: question, time: nowLabel };
+      existing.push(userTurn);
+      input.value = "";
+      document.getElementById("pb-chat-count").textContent = "0/1000";
+      renderProofBotMessages();
+
+      try {
+        const data = await safeJsonFetch("/api/proofbot/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            question,
+            workspace: ws,
+            doc_id: docId,
+            history: historyPayload,
+            threshold,
+          }),
+        });
+
+        if (data.status === "BLOCKED") {
+          userTurn.status = "BLOCKED";
+        }
+        existing.push({
+          role: "assistant",
+          content: data.answer || "",
+          status: data.status,
+          rewritten_question: data.rewritten_question,
+          pages: data.pages || [],
+          confidence: data.confidence,
+          citations: data.citations || [],
+          trace: data.trace || [],
+          redacted: Boolean(data.redacted),
+          latency_ms: data.latency_ms,
+          log_id: data.log_id,
+        });
+
+        if (data.quota && ws === currentWs) {
+          applyProofBotQuota(data.quota);
+        }
+        if (ws === currentWs && pbSelectedDocByWs[ws] === docId) {
+          renderProofBotMessages();
+        }
+        loadOverview();
+      } catch (err) {
+        // Roll back the failed user message and restore text so user can retry easily
+        const idx = existing.indexOf(userTurn);
+        if (idx !== -1) existing.splice(idx, 1);
+        if (ws === currentWs) {
+          input.value = question;
+          document.getElementById("pb-chat-count").textContent = `${question.length}/1000`;
+          setProofBotError(err.message);
+          renderProofBotMessages();
+        }
+      } finally {
+        pbSendingChat = false;
+        btn.disabled = false;
+        btn.textContent = "Send";
+      }
+    }
+
+    async function sendProofBotExplain() {
+      if (pbSendingExplain) return;
+      const doc = getSelectedProofBotDoc();
+      if (!doc) {
+        setProofBotError("Upload and select a document first.");
+        return;
+      }
+      const input = document.getElementById("pb-explain-input");
+      const text = input.value.trim();
+      if (!text) {
+        setProofBotError("Paste a word or line from the selected document first.");
+        return;
+      }
+
+      const ws = currentWs;
+      const docId = doc.id;
+      const btn = document.getElementById("pb-explain-btn");
+      setProofBotError("");
+      pbSendingExplain = true;
+      btn.disabled = true;
+      btn.textContent = "Explaining...";
+
+      try {
+        const data = await safeJsonFetch("/api/proofbot/explain", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text, workspace: ws, doc_id: docId }),
+        });
+
+        if (data.quota && ws === currentWs) {
+          applyProofBotQuota(data.quota);
+        }
+        if (ws !== currentWs || pbSelectedDocByWs[ws] !== docId) return;
+
+        const pagesArr = Array.isArray(data.pages) && data.pages.length ? data.pages : (data.page ? [data.page] : []);
+        const pageLabel = data.page ? `Page ${data.page}` : (pagesArr.length ? `Pages ${pagesArr.join(", ")}` : "");
+        const quoteHtml = data.original_line
+          ? `
+            <div style="font-size:11.5px; font-weight:700; text-transform:uppercase; letter-spacing:0.05em; color:var(--text-muted); margin-top:12px;">
+              Original Line ${pageLabel ? `(${escapeHtml(pageLabel)})` : ""}
+            </div>
+            <div class="pb-quote-box">${escapeHtml(data.original_line)}</div>`
+          : "";
+        const metaText = data.status === "BLOCKED"
+          ? "Request blocked by safety rules."
+          : `Grounded in ${escapeHtml(data.filename)} · ${data.nearby_chunk_count || 0} nearby chunk(s) checked${pagesArr.length ? ` · Pages: ${escapeHtml(pagesArr.join(", "))}` : ""}`;
+
+        document.getElementById("pb-explain-result").innerHTML = `
+          <div class="citation-card" style="margin-top:0; border-left-color:${data.status === "BLOCKED" ? "var(--blocked)" : "var(--verified)"};">
+            <div class="citation-head">
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <span class="badge ${escapeHtml(data.status)}">${escapeHtml(data.label || data.status)}</span>
+                ${data.redacted ? `<span class="badge REDACTED">REDACTED</span>` : ""}
+                ${pageLabel ? `<span class="pb-page-chip">${escapeHtml(pageLabel)}</span>` : ""}
+              </div>
+              <span class="mono" style="font-size:11.5px; color:var(--text-muted);">${data.latency_ms} ms</span>
+            </div>
+            ${quoteHtml}
+            <div class="answer-body" style="margin:10px 0 8px; white-space:pre-wrap; word-break:break-word;">${escapeHtml(data.explanation)}</div>
+            <div style="font-size:12px; color:var(--text-muted);">${metaText}</div>
+          </div>`;
+      } catch (err) {
+        if (ws === currentWs) {
+          setProofBotError(err.message);
+        }
+      } finally {
+        pbSendingExplain = false;
+        btn.disabled = false;
+        btn.textContent = "Explain in Simple English";
+      }
+    }
+
+    async function jumpToProofBot(docId, mode = "chat", prefillText = "") {
+      pbSelectedDocByWs[currentWs] = docId;
+      setProofBotMode(mode);
+      goView("proofbot");
+      if (mode === "explain" && prefillText) {
+        const clean = prefillText.slice(0, 1000);
+        const explainInput = document.getElementById("pb-explain-input");
+        explainInput.value = clean;
+        document.getElementById("pb-explain-count").textContent = `${clean.length}/1000`;
+        document.getElementById("pb-explain-result").innerHTML = "";
+        explainInput.focus();
+      }
+    }
+
+    function explainSelectionFromModal() {
+      const docId = currentModalDocId;
+      const selected = String(window.getSelection ? window.getSelection().toString() : "").trim();
+      closeModal();
+      if (!docId) return;
+      jumpToProofBot(docId, "explain", selected);
+      if (!selected) {
+        setProofBotError("Highlight a word or line in the document inspector—or paste it below—then click Explain.");
+      }
+    }
+
+    function askFromModal() {
+      const docId = currentModalDocId;
+      closeModal();
+      if (!docId) return;
+      jumpToProofBot(docId, "chat");
+    }
+
+    const pbChatInput = document.getElementById("pb-chat-input");
+    pbChatInput.addEventListener("input", () => {
+      document.getElementById("pb-chat-count").textContent = `${pbChatInput.value.length}/1000`;
+    });
+    pbChatInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendProofBotChat();
+      }
+    });
+
+    const pbExplainInput = document.getElementById("pb-explain-input");
+    pbExplainInput.addEventListener("input", () => {
+      document.getElementById("pb-explain-count").textContent = `${pbExplainInput.value.length}/1000`;
+    });
+
+    // ---------------------------
+    // Knowledge Base / Uploads / Jobs
+    // ---------------------------
+
     const dropzone = document.getElementById("dropzone");
     const fileInput = document.getElementById("file-input");
 
@@ -1150,6 +1764,9 @@
           if (document.getElementById("view-docs").classList.contains("active")) {
             await loadDocs();
           }
+          if (document.getElementById("view-proofbot").classList.contains("active")) {
+            await loadProofBotDocs();
+          }
         }
 
         if (activeJobs.length > 0 || tracked.size > 0) {
@@ -1175,6 +1792,7 @@
       try {
         const data = await safeJsonFetch(`/api/documents?workspace=${encodeURIComponent(currentWs)}`);
         const docs = data.documents || [];
+        pbDocsByWs[currentWs] = docs;
         document.getElementById("docs-count-badge").textContent = `${docs.length} file(s)`;
         if (!docs.length) {
           tbody.innerHTML = `<tr><td colspan="7" class="empty">No real documents indexed in this workspace yet. Upload files above or sync <span class="mono">real_data/${escapeHtml(currentWs)}</span>.</td></tr>`;
@@ -1194,6 +1812,11 @@
             <td class="mono" style="color:var(--text-muted); font-size:12px;">${fmtTime(d.uploaded_at)}</td>
             <td style="white-space:nowrap;"></td>`;
           const actionCell = tr.lastElementChild;
+          const chatBtn = document.createElement("button");
+          chatBtn.className = "btn btn-gold btn-sm";
+          chatBtn.textContent = "ProofBot";
+          chatBtn.style.marginRight = "6px";
+          chatBtn.addEventListener("click", () => jumpToProofBot(d.id, "chat"));
           const previewBtn = document.createElement("button");
           previewBtn.className = "btn btn-outline btn-sm";
           previewBtn.textContent = "Inspect";
@@ -1203,7 +1826,7 @@
           delBtn.className = "btn btn-danger";
           delBtn.textContent = "Delete";
           delBtn.addEventListener("click", () => deleteDoc(d.id, d.filename, origin));
-          actionCell.append(previewBtn, delBtn);
+          actionCell.append(chatBtn, previewBtn, delBtn);
           tbody.appendChild(tr);
         });
       } catch (err) {
@@ -1302,6 +1925,7 @@
     async function inspectDoc(id) {
       try {
         const data = await safeJsonFetch(`/api/documents/${id}/chunks`);
+        currentModalDocId = data.document.id;
         document.getElementById("modal-title").textContent = `${data.document.filename} (${data.chunks.length} chunks)`;
         document.getElementById("modal-body").innerHTML = data.chunks
           .map((c) => `
@@ -1330,9 +1954,16 @@
       if (!confirm(msg)) return;
       try {
         await safeJsonFetch(`/api/documents/${id}`, { method: "DELETE" });
+        delete pbChatHistoryByKey[getProofBotChatKey(currentWs, id)];
+        if (pbSelectedDocByWs[currentWs] === id) {
+          pbSelectedDocByWs[currentWs] = null;
+        }
         await loadDocs();
         await loadOverview();
         await refreshSuggestions();
+        if (document.getElementById("view-proofbot").classList.contains("active")) {
+          await loadProofBotDocs();
+        }
       } catch (err) {
         showToast("err", `Delete failed: ${err.message}`);
       }
