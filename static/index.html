@@ -1757,6 +1757,31 @@ html[data-theme="dark"]{
 .kpi-card:nth-child(1){background:#0f3535; border-color:#0f3535;}
 .kpi-card:nth-child(1) div{color:#fff;}
 .kpi-card:nth-child(2){background:var(--accent-soft); border-color:var(--accent-border);}
+/* ===== PHONE FIX START ===== */
+@media (max-width: 900px){
+  .sidebar{padding:12px; gap:10px;}
+  .session-card{display:none;}
+  .sidebar-footer{margin-top:0; padding-top:10px;}
+  .content{padding:12px;}
+  .table-wrap{overflow-x:auto;}
+  .result-answer, .citation-excerpt, .chunk-text, .msg-body,
+  .job-top, .job-msg, .sample-callout-text{overflow-wrap:anywhere;}
+}
+@media (max-width: 640px){
+  .hero-card{padding:20px 16px;}
+  .hero-card h2{font-size:21px;}
+  .hero-actions .btn{width:100%;}
+  .sample-callout .inline-group{width:100%;}
+  .sample-callout .btn{flex:1 1 100%;}
+  textarea, input, select{font-size:16px;}
+  .pb-messages{min-height:240px; max-height:55vh; padding:10px;}
+  .msg{max-width:96%;}
+  .btn{white-space:normal; line-height:1.25;}
+  .modal-backdrop{padding:8px;}
+  .modal{max-height:92vh;}
+  .toast-container{left:12px; right:12px; max-width:none;}
+}
+/* ===== PHONE FIX END ===== */
 /* ===== TEAL THEME END ===== */
 
   </style>
