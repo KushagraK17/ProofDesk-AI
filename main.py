@@ -205,7 +205,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="ProofRail AI (Public Demo)",
+    title="ProofDesk AI (Public Demo)",
     version="2.4.0",
     lifespan=lifespan,
 )
@@ -310,7 +310,7 @@ def _run_verification_pipeline(
             "timestamp": timestamp,
             "question": question.strip(),
             "status": "BLOCKED",
-            "answer": f"Blocked by ProofRail safety rail: {block_reason}",
+            "answer": f"Blocked by ProofDesk safety rail: {block_reason}",
             "citations": [],
             "confidence": None,
             "threshold": eff_threshold,
